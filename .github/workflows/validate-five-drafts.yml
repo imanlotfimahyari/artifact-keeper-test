@@ -23,16 +23,16 @@ jobs:
         include:
           - name: PR 7035 parallel permissions suite
             sha: ffb0a74a0422ed6faa809df1b122a416f4b8631e
-            args: --lib --features test-shard-handlers-2 api::handlers::permissions::tests:: -- --test-threads=8
+            args: '--lib --features test-shard-handlers-2 api::handlers::permissions::tests:: -- --test-threads=8'
           - name: PR 7038 staging promotion integration suite
             sha: 34ff678ceeb1ef2a6e4fc4bc067740bb08d95aae
-            args: --test staging_promotion_e2e_tests -- --ignored --test-threads=1
+            args: '--test staging_promotion_e2e_tests -- --ignored --test-threads=1'
           - name: PR 7039 OCI route test
             sha: bef93b0ceb84f5bd42de8d0177907a2ed5a840bc
-            args: --lib --features test-shard-router oci_replication_puts_use_upload_progress_limits_7034
+            args: '--lib --features test-shard-router oci_replication_puts_use_upload_progress_limits_7034'
           - name: PR 7039 OCI transfer deadline tests
             sha: bef93b0ceb84f5bd42de8d0177907a2ed5a840bc
-            args: --lib --features test-shard-services-2 7034
+            args: '--lib --features test-shard-services-2 7034'
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
