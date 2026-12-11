@@ -1,0 +1,7 @@
+# artifact-keeper#7034: an OCI push receives the same progress-based upload
+# budget over a slow peer link as a native OCI upload.
+COVERS="7034"
+PROFILES="storage.filesystem peer.second-instance peer.oci-paced-link"
+ORACLE="oracle.sh"
+RATE_LIMIT_ENABLED="false"
+UPSTREAM_ALLOW_PRIVATE_IPS="true"
