@@ -81,6 +81,8 @@ jobs:
         run: |
           set -euo pipefail
           source <(cargo llvm-cov show-env --sh)
+          mkdir -p "$PWD/target/llvm-cov-target"
+          export LLVM_PROFILE_FILE="$PWD/target/llvm-cov-target/%m-%p.profraw"
           ./scripts/ci/memory-cap.sh -- cargo nextest run --locked -p artifact-keeper-backend \
             --lib --features "test-shard-$SHARD" -E "test(=$TEST_NAME)" --no-tests=fail --profile ci
       - name: Verify the previously missed lines are covered
@@ -90,6 +92,7 @@ jobs:
           MINIMUM_LINES: ${{ matrix.minimum }}
         run: |
           set -euo pipefail
+          source <(cargo llvm-cov show-env --sh)
           cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/coverage.lcov"
           python3 - "$RUNNER_TEMP/coverage.lcov" <<'PY'
           import os
