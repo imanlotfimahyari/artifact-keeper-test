@@ -1,0 +1,5 @@
+# artifact-keeper#7002: the hosted catalog lists a successful promotion.
+# The same oracle drives single OCI, bulk PyPI and approved Cargo promotions.
+COVERS="7002"
+PROFILES="storage.filesystem"
+ORACLE="oracle.sh"
