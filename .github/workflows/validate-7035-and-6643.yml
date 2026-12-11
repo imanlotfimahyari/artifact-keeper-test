@@ -1,0 +1,86 @@
+name: Validate Artifact Keeper PR fixes
+on:
+  push:
+    branches: [validation/7035-services-2]
+    paths: [.github/workflows/validate-7035-and-6643.yml]
+permissions:
+  contents: read
+jobs:
+  services-2:
+    name: PR 7035 services-2 test shard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '10'
+      SQLX_OFFLINE: 'true'
+      AK_TESTS_REQUIRE_DB: '1'
+      DATABASE_URL: postgresql://registry:registry@localhost:5432/artifact_registry
+      JWT_SECRET: local-ci-fixture-only-at-least-32-bytes
+    services:
+      postgres:
+        image: ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
+        env:
+          POSTGRES_USER: registry
+          POSTGRES_PASSWORD: registry
+          POSTGRES_DB: artifact_registry
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: ffb0a74a0422ed6faa809df1b122a416f4b8631e
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.0
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+        with:
+          tool: cargo-nextest@0.9.152,sqlx-cli@0.9.1
+      - name: Install protoc
+        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+      - name: Apply migrations
+        run: sqlx migrate run --source backend/migrations
+      - name: Run the services-2 shard
+        run: |
+          set -euo pipefail
+          filter="($(python3 scripts/ci/test-shards.py filter services-2)) & ($(python3 scripts/ci/quarantine.py exclude))"
+          cargo nextest run --locked --workspace --lib --features test-shard-services-2 -E "$filter" --test-threads 8 --no-fail-fast --no-tests=fail --profile ci
+  audit:
+    name: PR 6643 dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: 74bc6aa6c9ee19bba1993da076382520d297f411
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.0
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+        with:
+          tool: cargo-audit@0.23.0
+      - name: Audit Rust dependencies
+        run: cargo audit
+      - name: Run OSV Scanner
+        env:
+          OSV_SCANNER_VERSION: 2.7.0
+          OSV_SCANNER_SHA256: 160c6253e2922e9e0a6a9771c5c4c40a4b3c6090b34a3cdd5e80c96cc2e4218b
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/osv-scanner"
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o "$bin" "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  ${bin}" | sha256sum -c -
+          chmod +x "$bin"
+          "$bin" scan source --config osv-scanner.toml --lockfile Cargo.lock
