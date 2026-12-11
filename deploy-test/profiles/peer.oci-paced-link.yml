@@ -1,0 +1,21 @@
+# Network pacing applies only to traffic sent through this test slot's relay.
+services:
+  peer-backend:
+    environment:
+      GLOBAL_REQUEST_TIMEOUT_SECS: "3"
+      UPLOAD_PROGRESS_WINDOW_SECS: "15"
+
+  oci-paced-link:
+    image: python:3.13-alpine
+    command: ["python", "/dtf/pace_oci.py"]
+    volumes:
+      - ./harness/tiers/oci-peer-transfer-deadline/pace_oci.py:/dtf/pace_oci.py:ro
+    networks: [dtf]
+    depends_on:
+      peer-backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1', 8080), 2).close()"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
