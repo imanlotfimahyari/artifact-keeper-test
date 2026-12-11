@@ -1,0 +1,119 @@
+name: Validate promotion catalog coverage
+on:
+  push:
+    branches: [validation/7038-promotion-coverage]
+    paths: [.github/workflows/validate-7038-promotion-coverage.yml]
+permissions:
+  contents: read
+jobs:
+  coverage:
+    name: PR 7038 promotion coverage (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: router
+            test: api::handlers::promotion::tests::announced_pypi_and_cargo_copies_register_target_versions
+            file: backend/src/api/handlers/promotion.rs
+            lines: 1435-1445
+            minimum: 10
+          - shard: services-1
+            test: services::oci_promotion::tests::registers_promoted_oci_tag_sizes_without_cataloging_digest_aliases
+            file: backend/src/services/oci_promotion.rs
+            lines: 277-288,290,292-303
+            minimum: 20
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '10'
+      SQLX_OFFLINE: 'true'
+      AK_TESTS_REQUIRE_DB: '1'
+      DATABASE_URL: postgresql://registry:registry@localhost:5432/artifact_registry
+    services:
+      postgres:
+        image: ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
+        env:
+          POSTGRES_USER: registry
+          POSTGRES_PASSWORD: registry
+          POSTGRES_DB: artifact_registry
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: d7fac103b7e7a9b78ed8aaabfee5bcbb3fba872c
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.0
+          components: llvm-tools-preview
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+        with:
+          tool: cargo-llvm-cov@0.9.1,cargo-nextest@0.9.152,sqlx-cli@0.9.1
+      - name: Install protoc
+        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+      - name: Apply migrations
+        run: sqlx migrate run --source backend/migrations
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "Added 12 GiB swap"
+          else
+            echo "::warning::Could not add extra swap"
+          fi
+      - name: Run targeted test with coverage
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_NAME: ${{ matrix.test }}
+        run: |
+          set -euo pipefail
+          source <(cargo llvm-cov show-env --sh)
+          ./scripts/ci/memory-cap.sh -- cargo nextest run --locked -p artifact-keeper-backend \
+            --lib --features "test-shard-$SHARD" -E "test(=$TEST_NAME)" --no-tests=fail --profile ci
+      - name: Verify the previously missed lines are covered
+        env:
+          TARGET_FILE: ${{ matrix.file }}
+          TARGET_LINES: ${{ matrix.lines }}
+          MINIMUM_LINES: ${{ matrix.minimum }}
+        run: |
+          set -euo pipefail
+          cargo llvm-cov report --lcov --output-path "$RUNNER_TEMP/coverage.lcov"
+          python3 - "$RUNNER_TEMP/coverage.lcov" <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          expected = set()
+          for value in os.environ["TARGET_LINES"].split(","):
+              first, _, last = value.partition("-")
+              expected.update(range(int(first), int(last or first) + 1))
+
+          matching = False
+          covered = set()
+          for row in Path(sys.argv[1]).read_text().splitlines():
+              if row.startswith("SF:"):
+                  matching = row[3:].endswith(os.environ["TARGET_FILE"])
+              elif matching and row.startswith("DA:"):
+                  line, hits, *_ = row[3:].split(",")
+                  if int(hits):
+                      covered.add(int(line))
+
+          covered &= expected
+          print(f"Previously uncovered lines now hit: {len(covered)}/{len(expected)}")
+          print(f"Hit lines: {sorted(covered)}")
+          if len(covered) < int(os.environ["MINIMUM_LINES"]):
+              sys.exit("Too few previously uncovered lines were exercised")
+          PY
