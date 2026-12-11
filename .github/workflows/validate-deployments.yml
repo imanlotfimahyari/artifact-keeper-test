@@ -1,0 +1,146 @@
+name: Artifact Keeper draft deployment proof
+
+on:
+  push:
+    branches: [validation/five-upstream-drafts]
+    paths: [.github/workflows/validate-deployments.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: validate-draft-deployments
+  cancel-in-progress: true
+
+jobs:
+  deployment:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Baseline deployment
+            mode: baseline
+            tier: 'promotion-package-catalog oci-peer-transfer-deadline'
+            image: ghcr.io/artifact-keeper/artifact-keeper-backend:sha-3656b87@sha256:15c3c19bf1042bfae71eba43d78d47dbac1cefb2d8359289a09310b04634fb03
+          - name: PR 7038 promotion deployment
+            mode: fixed
+            tier: promotion-package-catalog
+            sha: 34ff678ceeb1ef2a6e4fc4bc067740bb08d95aae
+            image: artifact-keeper-proof:promotion
+          - name: PR 7039 OCI peer deployment
+            mode: fixed
+            tier: oci-peer-transfer-deadline
+            sha: bef93b0ceb84f5bd42de8d0177907a2ed5a840bc
+            image: artifact-keeper-proof:replication
+    steps:
+      - name: Check out the test fixtures
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: fixtures
+      - name: Check out the upstream deployment harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: artifact-keeper/artifact-keeper-test
+          ref: 28cdd0c2cca36298effb5e77f628f2a39cbeaa81
+          persist-credentials: false
+          path: suite
+      - name: Stage and verify the test tiers
+        run: |
+          set -euo pipefail
+          for tier in promotion-package-catalog oci-peer-transfer-deadline; do
+            cp -R "fixtures/deploy-test/harness/tiers/$tier" suite/deploy-test/harness/tiers/
+            bash -n "suite/deploy-test/harness/tiers/$tier/oracle.sh"
+          done
+          cp fixtures/deploy-test/profiles/peer.oci-paced-link.yml suite/deploy-test/profiles/
+          (cd suite && scripts/check-fix-coverage.sh)
+      - name: Check out the exact backend PR commit
+        if: matrix.mode == 'fixed'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+          path: backend
+      - name: Install Rust
+        if: matrix.mode == 'fixed'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.0
+      - name: Build the backend used by the deployment tests
+        if: matrix.mode == 'fixed'
+        working-directory: backend
+        env:
+          BACKEND_IMAGE: ${{ matrix.image }}
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+          CARGO_INCREMENTAL: "0"
+          CARGO_BUILD_JOBS: "2"
+          SQLX_OFFLINE: "true"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: |
+          set -euo pipefail
+          bash scripts/ci/apt-install-bounded.sh protobuf-compiler lld
+          cargo build --locked -p artifact-keeper-backend --bin artifact-keeper
+          mkdir image
+          cp target/debug/artifact-keeper image/
+          cat > image/Dockerfile <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libssl3t64 liblzma5 libzstd1 zlib1g && rm -rf /var/lib/apt/lists/*
+          COPY artifact-keeper /usr/local/bin/artifact-keeper
+          CMD ["artifact-keeper"]
+          DOCKER
+          docker build --tag "$BACKEND_IMAGE" image
+      - name: Run real deployments and check the recorded outcomes
+        working-directory: suite
+        env:
+          BACKEND_IMAGE: ${{ matrix.image }}
+          EXPECTED_MODE: ${{ matrix.mode }}
+          TEST_TIERS: ${{ matrix.tier }}
+        run: |
+          set -euo pipefail
+          read -r -a tiers <<< "$TEST_TIERS"
+          for tier in "${tiers[@]}"; do
+            result=0
+            bash deploy-test/harness/run-tiers.sh --backend-image "$BACKEND_IMAGE" "$tier" || result=$?
+            python3 - "$tier" "$result" <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          tier, result = sys.argv[1:]
+          baseline = os.environ["EXPECTED_MODE"] == "baseline"
+          issue, case_count, message = {
+              "promotion-package-catalog": (7002, 3, "promoted version missing from destination catalog"),
+              "oci-peer-transfer-deadline": (7034, 1, "paced OCI image failed to replicate"),
+          }[tier]
+          expected_result = 1 if baseline else 0
+          if int(result) != expected_result:
+              sys.exit(f"{tier} returned {result} (expected {expected_result})")
+          reports = Path(f"deploy-test/results/{tier}").glob("*.xml")
+          cases = [case for report in reports for case in ET.parse(report).iter("testcase")]
+          fixes = [case for case in cases if f"FIX #{issue}:" in case.get("name", "")]
+          if len(fixes) != case_count or len(cases) != case_count + (1 if issue == 7002 else 2):
+              sys.exit(f"{tier}: unexpected case count {len(fixes)} fix / {len(cases)} total")
+          for case in cases:
+              if case.find("skipped") is not None or case.find("error") is not None:
+                  sys.exit(f"Unexpected skipped/infra case {case.get('name')}")
+              failure = case.find("failure")
+              actual = failure.get("message") if failure is not None else None
+              expected = message if baseline and case in fixes else None
+              if actual != expected:
+                  sys.exit(f"{case.get('name')}: {actual!r}, expected {expected!r}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print(f"- {tier}: {len(fixes)} expected {'RED' if baseline else 'GREEN'} cases.", file=summary)
+          PY
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: deployment-results-${{ strategy.job-index }}
+          path: suite/deploy-test/results/
+          if-no-files-found: warn
