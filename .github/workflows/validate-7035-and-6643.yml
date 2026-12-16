@@ -1,13 +1,23 @@
-name: Validate the Artifact Keeper services-2 shard
+name: Validate rebased Artifact Keeper PRs 7035 and 7085
 on:
   push:
-    branches: [validation/7035-services-2]
+    branches: [validation/7035-7085-rebased]
     paths: [.github/workflows/validate-7035-and-6643.yml]
 permissions:
   contents: read
 jobs:
-  services-2:
-    name: PR 7035 services-2 test shard
+  validate:
+    name: PR ${{ matrix.pr }} ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: 7035
+            shard: services-2
+            ref: 073d28d7395bb2bb00fe9484f1e033af43123a4f
+          - pr: 7085
+            shard: handlers-2
+            ref: 81a7db8d4cf7913b3a9ca878ecb6fa1a0892234c
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     env:
@@ -38,7 +48,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
-          ref: 1734c0e45612c5af8e4e24dfc67967954fa5d4ce
+          ref: ${{ matrix.ref }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
@@ -50,8 +60,12 @@ jobs:
         run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
       - name: Apply migrations
         run: sqlx migrate run --source backend/migrations
-      - name: Run the services-2 shard
+      - name: Check fail-open ratchet
+        run: python3 scripts/ci/check-fail-open.py check
+      - name: Run the selected shard
+        env:
+          SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          filter="($(python3 scripts/ci/test-shards.py filter services-2)) & ($(python3 scripts/ci/quarantine.py exclude))"
-          cargo nextest run --locked --workspace --lib --features test-shard-services-2 -E "$filter" --test-threads 8 --no-fail-fast --no-tests=fail --profile ci
+          filter="($(python3 scripts/ci/test-shards.py filter "$SHARD")) & ($(python3 scripts/ci/quarantine.py exclude))"
+          cargo nextest run --locked --workspace --lib --features "test-shard-$SHARD" -E "$filter" --test-threads 8 --no-fail-fast --no-tests=fail --profile ci
