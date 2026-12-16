@@ -1,0 +1,57 @@
+name: Validate AWS-LC SHA-256 facade
+on:
+  push:
+    branches: [validation/5579-sha256]
+    paths: [.github/workflows/validate-5579-sha256.yml]
+permissions:
+  contents: read
+jobs:
+  focused:
+    name: ${{ matrix.shard }} focused tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: services-1
+            filter: 'test(services::auth_service::tests::test_token_cache) | test(services::auth_service::tests::test_api_token_cache_ttl_constant)'
+          - shard: services-2
+            filter: 'test(crypto::digest::tests::sha256_matches_known_answers)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '10'
+      SQLX_OFFLINE: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: 383be001f194669e0bc95db57d9808a4c4b0485b
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.0
+          components: rustfmt
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Install protoc
+        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+      - name: Formatting and static checks
+        if: matrix.shard == 'services-1'
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          python3 scripts/ci/test-shards.py check
+          python3 scripts/ci/layering.py check
+          python3 scripts/ci/check-fail-open.py check
+      - name: Run focused tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_FILTER: ${{ matrix.filter }}
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 8 --no-fail-fast --no-tests=fail --profile ci
