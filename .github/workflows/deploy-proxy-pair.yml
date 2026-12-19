@@ -1,0 +1,130 @@
+name: Deployed Maven and NuGet controls and regressions
+on:
+  push:
+    branches: [validation/maven-nuget-7084-7086]
+    paths: [.github/workflows/deploy-proxy-pair.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  deploy:
+    name: ${{ matrix.case }} on ${{ matrix.candidate }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { case: maven, tests: 9430dcd1e34ca206738efcfed1efbfe45073c091, candidate: parent, sha: 96da9206d38acc861b865ad545da168a76981d34 }
+          - { case: nuget, tests: 68ebadf31a5172f5d342f4678fc65efaa56fc36d, candidate: parent, sha: 96da9206d38acc861b865ad545da168a76981d34 }
+          - { case: maven, tests: 9430dcd1e34ca206738efcfed1efbfe45073c091, candidate: maven, sha: 0c47f643bda40a68135a366ad022cbc793963d73 }
+          - { case: nuget, tests: 68ebadf31a5172f5d342f4678fc65efaa56fc36d, candidate: nuget, sha: a00666347ddfff6deffdcb84112a93773604bed9 }
+    env:
+      CANDIDATE: ${{ matrix.candidate }}
+      CASE: ${{ matrix.case }}
+      REVISION: ${{ matrix.sha }}
+      BACKEND_IMAGE: artifact-keeper-proof:${{ matrix.candidate }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.tests }}
+          fetch-depth: 2
+          persist-credentials: false
+          path: suite
+      - name: Validate the tier and advisory release wiring
+        working-directory: suite
+        run: |
+          set -euo pipefail
+          git diff --check HEAD^ HEAD
+          if [[ $CASE == maven ]]; then
+            tier=maven-checksum-cache-metrics
+            issue=7051
+          else
+            tier=nuget-registration-prefixes
+            issue=7041
+          fi
+          echo "TIER=$tier" >> "$GITHUB_ENV"
+          bash -n "deploy-test/harness/tiers/$tier/oracle.sh"
+          bash -n deploy-test/harness/run.sh
+          python3 -m py_compile "deploy-test/harness/tiers/$tier/probe.py"
+          scripts/check-fix-coverage.sh --require-wired --issue "$issue" | tee /tmp/coverage.txt
+          grep -E "^$tier +dtf-advisory" /tmp/coverage.txt
+          bash scripts/selftest-gate-concurrency.sh
+          bash scripts/selftest-gate-needs-closure.sh
+      - name: Wait for the pinned binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for i in {1..125}; do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/50553394849" --jq '.conclusion // .status')
+            case "$result" in
+              success) exit 0 ;;
+              queued|in_progress|waiting|pending) sleep 10 ;;
+              *) echo "Build returned $result"; exit 1 ;;
+            esac
+          done
+          exit 1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: backend-${{ matrix.candidate }}
+          run-id: 50553394849
+          github-token: ${{ github.token }}
+          path: image
+      - name: Check revision and build the deployment image
+        run: |
+          set -euo pipefail
+          cd image
+          test "$(cat commit)" = "$REVISION"
+          sha256sum --check checksum
+          chmod +x artifact-keeper
+          cat > Dockerfile <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libssl3t64 liblzma5 libzstd1 zlib1g && rm -rf /var/lib/apt/lists/*
+          COPY artifact-keeper /usr/local/bin/artifact-keeper
+          CMD ["artifact-keeper"]
+          DOCKER
+          docker build --tag "$BACKEND_IMAGE" .
+      - name: Deploy backend, PostgreSQL and HTTP fixture, then assert client behavior
+        working-directory: suite
+        run: |
+          set -euo pipefail
+          result=0
+          bash deploy-test/harness/run-tiers.sh --backend-image "$BACKEND_IMAGE" "$TIER" || result=$?
+          python3 - "$result" <<'PY'
+          import os, sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          tier = os.environ["TIER"]
+          parent = os.environ["CANDIDATE"] == "parent"
+          maven = os.environ["CASE"] == "maven"
+          number = 7051 if maven else 7041
+          failure = ("the checksum read changed the cache lookup count" if maven
+                     else "registration page was rewritten under flatcontainer and returned 404")
+          if int(sys.argv[1]) != int(parent):
+              sys.exit(f"Unexpected suite result {sys.argv[1]}")
+          cases = list(ET.parse(Path("deploy-test/results", tier, tier + ".xml")).iter("testcase"))
+          fixes = [c for c in cases if c.get("name", "").startswith(f"FIX #{number}:")]
+          if len(cases) != 4 or len(fixes) != (3 if maven else 1):
+              sys.exit("Unexpected case count")
+          for case in cases:
+              if case.find("skipped") is not None or case.find("error") is not None:
+                  sys.exit("Skipped or errored case")
+              failed = case.find("failure")
+              actual = failed.get("message") if failed is not None else None
+              expected = failure if parent and case in fixes else None
+              if actual != expected:
+                  sys.exit(f"{case.get('name')}: {actual!r}, expected {expected!r}")
+          verdict = "RED" if parent else "GREEN"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+              print(f"{verdict} on {os.environ['REVISION']} with tests `${{ matrix.tests }}`", file=out)
+              for case in cases:
+                  print("- " + case.get("name") + (" — reproduced" if case.find("failure") is not None else " — passed"), file=out)
+          print(f"Verified {verdict} for #{number}: {len(fixes)} fix cases, {len(cases)-len(fixes)} controls")
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: junit-${{ matrix.case }}-${{ matrix.candidate }}
+          path: suite/deploy-test/results/*/*.xml
+          if-no-files-found: warn
