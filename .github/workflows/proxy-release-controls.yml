@@ -1,4 +1,4 @@
-name: Reproduce the two proxy reports on release 1.12.4
+name: Check three checksum responses and three NuGet layouts on 1.12.4
 on:
   push:
     branches: [validation/maven-nuget-7084-7086]
