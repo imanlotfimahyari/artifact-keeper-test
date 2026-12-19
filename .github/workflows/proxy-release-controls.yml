@@ -1,0 +1,57 @@
+name: Reproduce the two proxy reports on release 1.12.4
+on:
+  push:
+    branches: [validation/maven-nuget-7084-7086]
+    paths: [.github/workflows/proxy-release-controls.yml]
+permissions:
+  contents: read
+jobs:
+  deploy:
+    name: ${{ matrix.case }} on ${{ matrix.candidate }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { case: maven, candidate: parent, sha: "1.12.4" }
+          - { case: nuget, candidate: parent, sha: "1.12.4" }
+    env:
+      CANDIDATE: ${{ matrix.candidate }}
+      CASE: ${{ matrix.case }}
+      REVISION: ${{ matrix.sha }}
+      BACKEND_IMAGE: ghcr.io/artifact-keeper/artifact-keeper-backend:1.12.4@sha256:9493103987daf677520bc44cf9d32a0d70df2314745f9cf444cf2d7a5d2339ca
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: probes
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: artifact-keeper/artifact-keeper-test
+          ref: 9547695dc364eff17f12dc0682dc186d20fdc2d5
+          persist-credentials: false
+          path: suite
+      - name: Deploy backend, PostgreSQL and HTTP fixture, then assert client behavior
+        working-directory: suite
+        run: |
+          set -euo pipefail
+          tier="proxy-proof-$CASE"
+          dir="deploy-test/harness/tiers/$tier"
+          mkdir "$dir"
+          cp ../probes/validation/proxy_pair.py "$dir/"
+          cat > "$dir/manifest" <<'MANIFEST'
+          PROFILES="storage.filesystem upstreams.mock-files"
+          ORACLE="oracle.sh"
+          RATE_LIMIT_ENABLED="false"
+          UPSTREAM_ALLOW_PRIVATE_IPS="true"
+          MANIFEST
+          cat > "$dir/oracle.sh" <<'ORACLE'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          exec python3 -u "$(dirname "$0")/proxy_pair.py"
+          ORACLE
+          bash deploy-test/harness/run-tiers.sh --backend-image "$BACKEND_IMAGE" "$tier"
+          report="deploy-test/results/$tier/observations.json"
+          jq -e --arg marker "PASS $CASE $CANDIDATE $REVISION" '.[-1] == $marker' "$report"
+          jq -r '.[] | "- " + .' "$report" >> "$GITHUB_STEP_SUMMARY"
