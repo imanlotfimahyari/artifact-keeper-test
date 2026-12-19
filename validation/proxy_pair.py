@@ -98,8 +98,9 @@ def counters(repo):
 
 
 def maven():
-    for sidecar in (False, True):
-        key = "mavenwith" if sidecar else "mavenwithout"
+    for code in (403, 404, 200):
+        sidecar = code == 200
+        key = f"maven{code}"
         root = "/" + key
         path = "/org/example/demo/1.0.0/demo-1.0.0.jar"
         origin = root + path
@@ -108,6 +109,9 @@ def maven():
         put(origin, jar, "application/java-archive")
         if sidecar:
             put(origin + ".sha1", sha1.encode(), "text/plain")
+        elif code == 403:
+            query = urllib.parse.urlencode({"path": origin + ".sha1", "code": code})
+            request(mock + "/__status?" + query, "POST", b"")
         remote(key, "maven", root)
         url = f"{base}/maven/{key}{path}"
         check(request(url)[2] == jar, "cold body differs")
@@ -121,7 +125,7 @@ def maven():
         check(cold["miss"] >= 1, f"primary miss absent: {cold}")
         before = (counts(origin), counts(origin + ".sha1"))
         check(before[0] == 1 and before[1] >= 1, f"cold request counts {before}")
-        report(f"Maven sidecar={sidecar}: cold counters {dict(cold)}, origin GETs {before}")
+        report(f"Maven upstream checksum HTTP {code}: cold counters {dict(cold)}, origin GETs {before}")
         for i in range(1, 4):
             previous = counters(key)
             status, headers, body = request(url)
@@ -137,7 +141,8 @@ def maven():
             check(before == after, "a warm read reached the origin")
             expected = {"hit": 1}
             if baseline:
-                expected = {"hit": 2} if sidecar else {"hit": 1, "miss_no_metadata": 1}
+                expected = {200: {"hit": 2}, 403: {"hit": 1, "miss_no_metadata": 1},
+                            404: {"hit": 1, "miss_no_content": 1}}[code]
             check(delta == expected, f"wanted {expected}, got {delta}")
 
 
