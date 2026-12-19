@@ -1,0 +1,54 @@
+name: Build Maven and NuGet deployment candidates
+on:
+  push:
+    branches: [validation/maven-nuget-7084-7086]
+    paths: [.github/workflows/build-proxy-pair.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { candidate: parent, sha: 96da9206d38acc861b865ad545da168a76981d34 }
+          - { candidate: maven, sha: 0c47f643bda40a68135a366ad022cbc793963d73 }
+          - { candidate: nuget, sha: a00666347ddfff6deffdcb84112a93773604bed9 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+          path: backend
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.0
+      - name: Build the backend used by the deployment tests
+        working-directory: backend
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+          CARGO_INCREMENTAL: "0"
+          CARGO_BUILD_JOBS: "2"
+          SQLX_OFFLINE: "true"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: |
+          set -euo pipefail
+          bash scripts/ci/apt-install-bounded.sh protobuf-compiler lld
+          cargo build --locked -p artifact-keeper-backend --bin artifact-keeper
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          mkdir ../bundle
+          cp target/debug/artifact-keeper ../bundle/
+          git rev-parse HEAD > ../bundle/commit
+          cd ../bundle
+          sha256sum artifact-keeper > checksum
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: backend-${{ matrix.candidate }}
+          path: bundle/
+          retention-days: 3
+          if-no-files-found: error
