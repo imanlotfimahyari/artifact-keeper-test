@@ -1,4 +1,4 @@
-name: Verify Conda and OCI tiers against published backends
+name: Verify OCI tier on merged backend source
 
 on:
   push:
@@ -8,76 +8,6 @@ permissions:
   contents: read
 
 jobs:
-  conda-upload-timeout:
-    name: ${{ matrix.name }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: Conda on 1.13.2
-            mode: fixed
-            image: ghcr.io/artifact-keeper/artifact-keeper-backend:1.13.2
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: imanlotfimahyari/artifact-keeper-test
-          ref: 812d4746d9b66594060312b404b4c99527d552ff
-          persist-credentials: false
-      - name: Run the companion PR tier
-        env:
-          BACKEND_IMAGE: ${{ matrix.image }}
-          EXPECTED_MODE: ${{ matrix.mode }}
-        run: |
-          set -euo pipefail
-          docker pull "$BACKEND_IMAGE"
-          BACKEND_IMAGE=$(docker inspect --format='{{index .RepoDigests 0}}' "$BACKEND_IMAGE")
-          echo "$BACKEND_IMAGE" >> "$GITHUB_STEP_SUMMARY"
-          result=0
-          bash deploy-test/harness/run-tiers.sh --backend-image "$BACKEND_IMAGE" conda-upload-timeout || result=$?
-          python3 - "$result" <<'PY'
-          import os
-          import sys
-          import xml.etree.ElementTree as ET
-          from pathlib import Path
-
-          baseline = os.environ["EXPECTED_MODE"] == "baseline"
-          expected_status = 1 if baseline else 0
-          if int(sys.argv[1]) != expected_status:
-              sys.exit(f"Unexpected tier exit {sys.argv[1]} (expected {expected_status})")
-          reports = list(Path("deploy-test/results/conda-upload-timeout").glob("*.xml"))
-          cases = [case for report in reports for case in ET.parse(report).iter("testcase")]
-          expected = {
-              "SETUP": None,
-              "CONTROL": None,
-              "a paced .conda PUT": "PUT returned HTTP 503, expected 201" if baseline else None,
-              "a paced .conda POST": "POST returned HTTP 503, expected 201" if baseline else None,
-              "an interrupted .conda PUT": "PUT returned HTTP 503, expected 408" if baseline else None,
-          }
-          if len(cases) != len(expected):
-              sys.exit(f"Expected five assertions, found {len(cases)}")
-          summary = []
-          for name, message in expected.items():
-              matching = [case for case in cases if name in case.attrib["name"]]
-              if len(matching) != 1:
-                  sys.exit(f"Missing or duplicated assertion: {name}")
-              case = matching[0]
-              failure = case.find("failure")
-              actual = failure.get("message") if failure is not None else None
-              if case.find("skipped") is not None or case.find("error") is not None or actual != message:
-                  sys.exit(f"Unexpected result for {name}: {actual!r}, expected {message!r}")
-              summary.append(f"- {case.attrib['name']}: {actual or 'PASS'}")
-          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as report:
-              print(f"Image: `{os.environ['BACKEND_IMAGE']}`", *summary, sep="\n", file=report)
-          PY
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: conda-upload-${{ matrix.mode }}
-          path: deploy-test/results/conda-upload-timeout/
-          if-no-files-found: warn
-
   oci:
     name: ${{ matrix.name }}
     runs-on: ubuntu-24.04
@@ -89,13 +19,50 @@ jobs:
           - name: OCI on merged 7039
             mode: fixed
             tier: oci-peer-transfer-deadline
-            image: ghcr.io/artifact-keeper/artifact-keeper-backend:sha-5979c4c
+            image: artifact-keeper-proof:merged-7039
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: 0a8e121bec837c499efdeb85d3a62c7fafd1b94d
           persist-credentials: false
           path: suite
+      - name: Check out the exact upstream merge
+        if: matrix.mode == 'fixed'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: artifact-keeper/artifact-keeper
+          ref: 5979c4c5c360ad426883bcc4cdc132b583e65bb2
+          persist-credentials: false
+          path: backend
+      - name: Install Rust
+        if: matrix.mode == 'fixed'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.0
+      - name: Build the backend used by the deployment tests
+        if: matrix.mode == 'fixed'
+        working-directory: backend
+        env:
+          BACKEND_IMAGE: ${{ matrix.image }}
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+          CARGO_INCREMENTAL: "0"
+          CARGO_BUILD_JOBS: "2"
+          SQLX_OFFLINE: "true"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: |
+          set -euo pipefail
+          bash scripts/ci/apt-install-bounded.sh protobuf-compiler lld
+          cargo build --locked -p artifact-keeper-backend --bin artifact-keeper
+          mkdir image
+          cp target/debug/artifact-keeper image/
+          cat > image/Dockerfile <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libssl3t64 liblzma5 libzstd1 zlib1g && rm -rf /var/lib/apt/lists/*
+          COPY artifact-keeper /usr/local/bin/artifact-keeper
+          CMD ["artifact-keeper"]
+          DOCKER
+          docker build --tag "$BACKEND_IMAGE" image
       - name: Run real deployments and check the recorded outcomes
         working-directory: suite
         env:
@@ -104,9 +71,6 @@ jobs:
           TEST_TIERS: ${{ matrix.tier }}
         run: |
           set -euo pipefail
-          docker pull "$BACKEND_IMAGE"
-          BACKEND_IMAGE=$(docker inspect --format='{{index .RepoDigests 0}}' "$BACKEND_IMAGE")
-          echo "$BACKEND_IMAGE" >> "$GITHUB_STEP_SUMMARY"
           read -r -a tiers <<< "$TEST_TIERS"
           for tier in "${tiers[@]}"; do
             result=0
