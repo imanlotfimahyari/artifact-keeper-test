@@ -1,0 +1,18 @@
+name: Compose edge TLS smoke on PR 7142
+on:
+  push:
+    branches: [validation/7142-compose-0a09e3e]
+    paths: [.github/workflows/validate-compose-edge.yml]
+permissions:
+  contents: read
+jobs:
+  compose-edge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: 0a09e3e19d004471152bed722c134f064e8273c8
+          persist-credentials: false
+      - run: bash scripts/ci/tls-pq-edge-smoke.sh
