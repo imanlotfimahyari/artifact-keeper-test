@@ -1,0 +1,195 @@
+name: Revalidate promotion catalog and deployment
+on:
+  push:
+    branches: [validation/7038-1026-5452d875]
+    paths: [.github/workflows/check-promotion-pair.yml]
+permissions:
+  contents: read
+jobs:
+  postgres:
+    name: PR 7038 PostgreSQL (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: router
+            test: api::handlers::promotion::tests::announced_pypi_and_cargo_copies_register_target_versions
+          - shard: services-1
+            test: services::oci_promotion::tests::registers_promoted_oci_tag_sizes_without_cataloging_digest_aliases
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '10'
+      SQLX_OFFLINE: 'true'
+      AK_TESTS_REQUIRE_DB: '1'
+      DATABASE_URL: postgresql://registry:registry@localhost:5432/artifact_registry
+    services:
+      postgres:
+        image: ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
+        env:
+          POSTGRES_USER: registry
+          POSTGRES_PASSWORD: registry
+          POSTGRES_DB: artifact_registry
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: 5452d875186910a3d640e57c21b98c9a18d7f42d
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.0
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+        with:
+          tool: cargo-nextest@0.9.152,sqlx-cli@0.9.1
+      - name: Install protoc
+        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+      - name: Apply migrations
+        run: sqlx migrate run --source backend/migrations
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "Added 12 GiB swap"
+          else
+            echo "::warning::Could not add extra swap"
+          fi
+      - name: Run promotion regressions on PostgreSQL
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_NAME: ${{ matrix.test }}
+        run: |
+          set -euo pipefail
+          run_test() {
+            ./scripts/ci/memory-cap.sh -- cargo nextest run --locked -p artifact-keeper-backend \
+              --lib --features "test-shard-$SHARD" -E "test(=$1)" --no-tests=fail --profile ci
+          }
+          run_test "$TEST_NAME"
+          if [[ "$SHARD" == router ]]; then
+            run_test api::handlers::promotion::tests::promoted_crate_drops_the_target_index_cache_entry
+          fi
+  deployment:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: PR 1026 against PR 7038
+            mode: fixed
+            tier: promotion-package-catalog
+            sha: 5452d875186910a3d640e57c21b98c9a18d7f42d
+            image: artifact-keeper-proof:promotion
+    steps:
+      - name: Check out PR 1026 including its deployment harness
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: d7fce682c2622ddd713ed1b733ebc60a2d62d66a
+          path: suite
+          persist-credentials: false
+      - name: Check the promotion tier
+        working-directory: suite
+        run: |
+          bash -n deploy-test/harness/tiers/promotion-package-catalog/oracle.sh
+          scripts/check-fix-coverage.sh
+      - name: Check out the exact backend PR commit
+        if: matrix.mode == 'fixed'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+          path: backend
+      - name: Install Rust
+        if: matrix.mode == 'fixed'
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.0
+      - name: Build the backend used by the deployment tests
+        if: matrix.mode == 'fixed'
+        working-directory: backend
+        env:
+          BACKEND_IMAGE: ${{ matrix.image }}
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_DEV_CODEGEN_UNITS: "256"
+          CARGO_INCREMENTAL: "0"
+          CARGO_BUILD_JOBS: "2"
+          SQLX_OFFLINE: "true"
+          RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+        run: |
+          set -euo pipefail
+          bash scripts/ci/apt-install-bounded.sh protobuf-compiler lld
+          cargo build --locked -p artifact-keeper-backend --bin artifact-keeper
+          mkdir image
+          cp target/debug/artifact-keeper image/
+          cat > image/Dockerfile <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libssl3t64 liblzma5 libzstd1 zlib1g && rm -rf /var/lib/apt/lists/*
+          COPY artifact-keeper /usr/local/bin/artifact-keeper
+          CMD ["artifact-keeper"]
+          DOCKER
+          docker build --tag "$BACKEND_IMAGE" image
+      - name: Run real deployments and check the recorded outcomes
+        working-directory: suite
+        env:
+          BACKEND_IMAGE: ${{ matrix.image }}
+          EXPECTED_MODE: ${{ matrix.mode }}
+          TEST_TIERS: ${{ matrix.tier }}
+        run: |
+          set -euo pipefail
+          read -r -a tiers <<< "$TEST_TIERS"
+          for tier in "${tiers[@]}"; do
+            result=0
+            bash deploy-test/harness/run-tiers.sh --backend-image "$BACKEND_IMAGE" "$tier" || result=$?
+            python3 - "$tier" "$result" <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          tier, result = sys.argv[1:]
+          baseline = os.environ["EXPECTED_MODE"] == "baseline"
+          issue, case_count, message = {
+              "promotion-package-catalog": (7002, 3, "promoted version missing from destination catalog"),
+              "oci-peer-transfer-deadline": (7034, 1, "paced OCI image failed to replicate"),
+          }[tier]
+          expected_result = 1 if baseline else 0
+          if int(result) != expected_result:
+              sys.exit(f"{tier} returned {result} (expected {expected_result})")
+          reports = Path(f"deploy-test/results/{tier}").glob("*.xml")
+          cases = [case for report in reports for case in ET.parse(report).iter("testcase")]
+          fixes = [case for case in cases if f"FIX #{issue}:" in case.get("name", "")]
+          if len(fixes) != case_count or len(cases) != case_count + (1 if issue == 7002 else 2):
+              sys.exit(f"{tier}: unexpected case count {len(fixes)} fix / {len(cases)} total")
+          for case in cases:
+              if case.find("skipped") is not None or case.find("error") is not None:
+                  sys.exit(f"Unexpected skipped/infra case {case.get('name')}")
+              failure = case.find("failure")
+              actual = failure.get("message") if failure is not None else None
+              expected = message if baseline and case in fixes else None
+              if actual != expected:
+                  sys.exit(f"{case.get('name')}: {actual!r}, expected {expected!r}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              print(f"- {tier}: {len(fixes)} expected {'RED' if baseline else 'GREEN'} cases.", file=summary)
+          PY
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: deployment-results-${{ strategy.job-index }}
+          path: suite/deploy-test/results/
+          if-no-files-found: warn
