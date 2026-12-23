@@ -16,33 +16,88 @@ jobs:
         run: |
           set -eu
           rustc -V
-          mkdir -p "$RUNNER_TEMP/bench/src"
-          curl -fsSL "https://raw.githubusercontent.com/artifact-keeper/artifact-keeper/0132fc1ddbc18096e3646a0fea50d51677d39245/backend/src/services/scanner_adapter_client.rs" -o "$RUNNER_TEMP/bench/client.rs"
-          cd "$RUNNER_TEMP/bench"
+          mkdir -p "$RUNNER_TEMP/probe/src"
+          cd "$RUNNER_TEMP/probe"
+          for module in scanner_adapter_client image_scanner incus_scanner trivy_fs_scanner oci_rootfs; do
+            ref=01f468442882f8d09214ba04a751d1187c9c3490
+            if [ "$module" = oci_rootfs ]; then ref=cc98aa502be457462e2bb67a28619e36745afc9d; fi
+            curl -fsSL "https://raw.githubusercontent.com/imanlotfimahyari/artifact-keeper/$ref/backend/src/services/$module.rs" -o "$module.rs"
+          done
+          rustfmt --edition 2021 --check *.rs || echo "Check formatting diff above"
           cat > Cargo.toml <<'EOF'
           [package]
-          name = "tarbench"
+          name = "probe"
           version = "0.1.0"
           edition = "2021"
           [dependencies]
           walkdir = "2"
           tar = "0.4"
+          tempfile = "3.27"
+          tokio = { version = "1", features = ["full","test-util"] }
+          tokio-util = {version = "0.7", features = ["io","io-util"]}
+          reqwest = {version="0.13",default-features=false, features=["json","stream","form"]}
+          serde = {version="1", features=["derive"]}
+          serde_json = "1"
+          tracing = "0.1"
+          futures = "0.3"
+          thiserror = "2"
+          [dev-dependencies]
+          wiremock = "0.6"
           EOF
           cat >src/main.rs <<'EOF'
-          use std::path::Path;
-          #[derive(Debug)]
-          #[allow(dead_code)]
-          enum AppError { Internal(String), ScannerEngineUnavailable(String) }
-          type Result<T> = std::result::Result<T, AppError>;
-          fn main() {
-              let tar = tar_workspace_capped(Path::new("workspace"), 1 << 30).unwrap();
-              println!("tar bytes = {}", std::hint::black_box(tar).len());
+          #![allow(dead_code,unused_imports)]
+          mod error {
+              #[derive(Debug, thiserror::Error)]
+              pub enum AppError { #[error("{0}")] Internal(String), #[error("{0}")] ScannerEngineUnavailable(String) }
+              pub type Result<T> = std::result::Result<T, AppError>;
+          }
+          mod config {pub fn secret_or_env(_: &str)->Result<Option<String>,String>{Ok(None)}}
+          mod models {pub mod security { pub type VulnDbProvenance=serde_json::Value; }}
+          mod services {
+              pub mod image_scanner { pub type TrivyReport=serde_json::Value; pub fn configured_adapter_registry_url()->Option<String>{None} }
+              pub mod scanner_service {
+                  pub struct VersionCache;
+                  pub async fn cached_trivy_cli_version(_: &VersionCache)->Option<String>{None}
+                  pub struct AdapterVulnDb;
+                  impl AdapterVulnDb { pub fn lenient(x:Option<&serde_json::Value>)->Option<serde_json::Value>{x.cloned()} }
+              }
+              pub mod http_client {pub fn internal_service_client_builder()->reqwest::ClientBuilder {reqwest::Client::builder()}}
+              pub mod scan_queue {
+                  pub fn note_engine_unavailable(){}
+                  pub fn in_background_band()->bool{false}
+                  pub const BACKGROUND_PRIORITY_HEADER:(&str,&str)=("X-Scan-Priority","background");
+              }
+              pub mod metrics_service {pub fn record_scanner_health_check_failure(_:&str,_:&str){}}
+          }
+          mod client;
+          mod link;
+          fn main(){
+              let spool=client::tar_workspace_capped(std::path::Path::new("workspace"),std::path::Path::new("."),1<<30).unwrap();
+              println!("tar bytes = {}",spool.as_file().metadata().unwrap().len());
           }
           EOF
-          sed -n '/^pub(crate) fn tar_workspace_capped(/,/^}/p' client.rs >>src/main.rs
+          python3 - <<'PY'
+          from pathlib import Path
+          src=Path('scanner_adapter_client.rs').read_text()
+          def section(a,b):
+              start=src.index(a)
+              return src[start:src.index(b,start)]
+          client=src[:src.index('    // ---- readiness wait')].replace('#[cfg(ak_test_shard = "services-2")]','')
+          client+=section('    fn tiny_tar()', '    /// A ready adapter + successful job')
+          client+=section('    async fn fs_posts(', '    /// #5657: time the adapter')
+          client+=src[src.index('    #[tokio::test]\n    async fn dropping_scan_removes_workspace_tar'):]
+          Path('src/client.rs').write_text(client)
+          src=Path('oci_rootfs.rs').read_text()
+          link='use crate::error::AppError; use std::path::Path;\n'
+          link+=section('const MAX_ERROR_PATH_CHARS:', '/// Applies image layers')
+          link+=section('    #[test]\n    fn hard_link_limit_points', '    #[test]\n    fn hard_links_must')
+          Path('src/link.rs').write_text(link)
+          PY
+          cargo test -q -- --nocapture
           cargo build -q
           mkdir workspace
           for size in 32 128 256; do
             dd if=/dev/zero of=workspace/data bs=1M count=$size status=none
-            /usr/bin/time -f "workspace=$size MiB peak_rss=%M KiB" target/debug/tarbench
+            /usr/bin/time -f "workspace=$size MiB peak_rss=%M KiB" target/debug/probe
           done
+          cargo clippy --tests -q -- -D warnings
