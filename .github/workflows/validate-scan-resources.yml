@@ -1,10 +1,52 @@
-name: Check scanner workspace changes
+name: Test scanner changes in the backend
 on:
   push:
     branches: [validation/fs-scan-resources-0132fc1]
+    paths: [.github/workflows/validate-scan-resources.yml]
 permissions:
   contents: read
 jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ref: 3ef0d170d9f95a5bfd54565fb9461bee26d2b213
+            shard: services-2
+            filter: 'services::scanner_adapter_client::tests::'
+          - ref: 891e6d772e7c518b3fab8e41480dc4937c59e2e0
+            shard: services-1
+            filter: 'services::oci_rootfs::tests::'
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      SQLX_OFFLINE: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.0
+          components: rustfmt
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+        with:
+          tool: cargo-nextest@0.9.152
+      - run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+      - run: cargo fmt --all -- --check
+      - run: python3 scripts/ci/layering.py check
+      - run: python3 scripts/ci/check-fail-open.py check
+      - name: Run scanner tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          FILTER: ${{ matrix.filter }}
+        run: cargo nextest run --locked --workspace --lib --features "test-shard-$SHARD" -E "test($FILTER)" --test-threads 4 --no-fail-fast --no-tests=fail --profile ci
   focused:
     runs-on: ubuntu-latest
     timeout-minutes: 12
@@ -19,11 +61,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/probe/src"
           cd "$RUNNER_TEMP/probe"
           for module in scanner_adapter_client image_scanner incus_scanner trivy_fs_scanner oci_rootfs; do
-            ref=01f468442882f8d09214ba04a751d1187c9c3490
-            if [ "$module" = oci_rootfs ]; then ref=cc98aa502be457462e2bb67a28619e36745afc9d; fi
+            ref=3ef0d170d9f95a5bfd54565fb9461bee26d2b213
+            if [ "$module" = oci_rootfs ]; then ref=891e6d772e7c518b3fab8e41480dc4937c59e2e0; fi
             curl -fsSL "https://raw.githubusercontent.com/imanlotfimahyari/artifact-keeper/$ref/backend/src/services/$module.rs" -o "$module.rs"
           done
-          rustfmt --edition 2021 --check *.rs || echo "Check formatting diff above"
+          rustfmt --edition 2021 --check *.rs
           cat > Cargo.toml <<'EOF'
           [package]
           name = "probe"
@@ -39,7 +81,7 @@ jobs:
           serde = {version="1", features=["derive"]}
           serde_json = "1"
           tracing = "0.1"
-          futures = "0.3"
+          libc = "0.2"
           thiserror = "2"
           [dev-dependencies]
           wiremock = "0.6"
