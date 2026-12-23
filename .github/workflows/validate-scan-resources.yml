@@ -1,0 +1,48 @@
+name: Check scanner workspace changes
+on:
+  push:
+    branches: [validation/fs-scan-resources-0132fc1]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check scan workspace behavior
+        run: |
+          set -eu
+          rustc -V
+          mkdir -p "$RUNNER_TEMP/bench/src"
+          curl -fsSL "https://raw.githubusercontent.com/artifact-keeper/artifact-keeper/0132fc1ddbc18096e3646a0fea50d51677d39245/backend/src/services/scanner_adapter_client.rs" -o "$RUNNER_TEMP/bench/client.rs"
+          cd "$RUNNER_TEMP/bench"
+          cat > Cargo.toml <<'EOF'
+          [package]
+          name = "tarbench"
+          version = "0.1.0"
+          edition = "2021"
+          [dependencies]
+          walkdir = "2"
+          tar = "0.4"
+          EOF
+          cat >src/main.rs <<'EOF'
+          use std::path::Path;
+          #[derive(Debug)]
+          #[allow(dead_code)]
+          enum AppError { Internal(String), ScannerEngineUnavailable(String) }
+          type Result<T> = std::result::Result<T, AppError>;
+          fn main() {
+              let tar = tar_workspace_capped(Path::new("workspace"), 1 << 30).unwrap();
+              println!("tar bytes = {}", std::hint::black_box(tar).len());
+          }
+          EOF
+          sed -n '/^pub(crate) fn tar_workspace_capped(/,/^}/p' client.rs >>src/main.rs
+          cargo build -q
+          mkdir workspace
+          for size in 32 128 256; do
+            dd if=/dev/zero of=workspace/data bs=1M count=$size status=none
+            /usr/bin/time -f "workspace=$size MiB peak_rss=%M KiB" target/debug/tarbench
+          done
