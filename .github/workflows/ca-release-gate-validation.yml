@@ -1,4 +1,4 @@
-name: Retry digest test on backend 7bd91e29
+name: Standalone digest test on backend 7bd91e29
 
 on:
   push:
@@ -9,23 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  focused:
-    name: ${{ matrix.shard }} focused tests
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - shard: services-2
-            filter: 'test(crypto::digest::tests::sha256_matches_known_answers)'
+  digest:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_BUILD_JOBS: '4'
-      CARGO_INCREMENTAL: '0'
-      CARGO_NET_RETRY: '10'
-      SQLX_OFFLINE: 'true'
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -36,29 +22,25 @@ jobs:
         with:
           toolchain: 1.98.0
           components: rustfmt
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
-        with:
-          tool: cargo-nextest@0.9.152
-      - name: Install protoc
-        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
-      - name: Add swap
-        run: |
-          if sudo fallocate -l 12G /ak-ci-swapfile \
-             && sudo chmod 600 /ak-ci-swapfile \
-             && sudo mkswap /ak-ci-swapfile >/dev/null \
-             && sudo swapon /ak-ci-swapfile; then
-            echo "added a 12 GiB swapfile"
-          else
-            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
-          fi
-          swapon --show
-          free -m
-
-      - name: Run focused tests
-        env:
-          SHARD: ${{ matrix.shard }}
-          TEST_FILTER: ${{ matrix.filter }}
+      - name: Run the unmodified digest module with locked AWS-LC and hex versions
         run: |
           set -euo pipefail
-          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 8 --no-fail-fast --no-tests=fail --profile ci
-
+          test "$(git rev-parse HEAD)" = "7bd91e29a1accae19398f76ae585b334205c85d0"
+          work=$(mktemp -d)
+          cp Cargo.lock "$work/"
+          cp backend/src/crypto/digest.rs "$work/lib.rs"
+          cmp backend/src/crypto/digest.rs "$work/lib.rs"
+          cd "$work"
+          cat >Cargo.toml <<'EOF'
+          [package]
+          name = "ca-digest-check"
+          version = "0.1.0"
+          edition = "2024"
+          [lib]
+          path = "lib.rs"
+          [dependencies]
+          aws-lc-rs = "=1.18.1"
+          hex = "=0.4.3"
+          EOF
+          RUSTFLAGS='--cfg ak_test_shard="services-2"' cargo +1.98.0 test --lib -- tests::sha256_matches_known_answers --exact | tee result.txt
+          grep -q '1 passed; 0 failed' result.txt
