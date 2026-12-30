@@ -1,4 +1,4 @@
-name: Validate CA rotation on backend 7bd91e29
+name: Retry digest test on backend 7bd91e29
 
 on:
   push:
@@ -9,101 +9,12 @@ permissions:
   contents: read
 
 jobs:
-  custom-ca-rotation:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 100
-    env:
-      BACKEND_SHA: 7bd91e29a1accae19398f76ae585b334205c85d0
-      TESTS_SHA: 184152e9f24eefdf24c3623a448b4e0dbf940459
-    steps:
-      - name: Check out backend PR 5194
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: imanlotfimahyari/artifact-keeper
-          ref: 7bd91e29a1accae19398f76ae585b334205c85d0
-          persist-credentials: false
-
-      - name: Verify the backend revision
-        run: test "$(git rev-parse HEAD)" = "$BACKEND_SHA"
-
-      - name: Add swap
-        run: |
-          if sudo fallocate -l 12G /ak-ci-swapfile \
-             && sudo chmod 600 /ak-ci-swapfile \
-             && sudo mkswap /ak-ci-swapfile >/dev/null \
-             && sudo swapon /ak-ci-swapfile; then
-            echo "added a 12 GiB swapfile"
-          else
-            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
-          fi
-          swapon --show
-          free -m
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-        with:
-          driver-opts: |
-            memory=12g
-            memory-swap=27g
-
-      - name: Build backend image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          context: .
-          file: ./docker/Dockerfile.backend
-          platforms: linux/amd64
-          push: false
-          load: true
-          tags: artifact-keeper-backend:pr-test
-
-          build-args: |
-            CARGO_BUILD_JOBS=4
-            CARGO_PROFILE=ci
-            GIT_SHA=7bd91e29a1accae19398f76ae585b334205c85d0
-
-
-      - name: Check out test PR 916
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: imanlotfimahyari/artifact-keeper-test
-          ref: 184152e9f24eefdf24c3623a448b4e0dbf940459
-          path: ca-tests
-          persist-credentials: false
-
-      - name: Run the mounted CA rotation release-gate tier
-        working-directory: ca-tests
-        run: |
-          set -euo pipefail
-          test "$(git rev-parse HEAD)" = "$TESTS_SHA"
-          docker image inspect artifact-keeper-backend:pr-test --format 'Backend image ID {{.Id}}'
-          bash deploy-test/harness/run.sh custom-ca-rotation --backend-image artifact-keeper-backend:pr-test
-          python3 - <<'PY'
-          from pathlib import Path
-          from xml.etree import ElementTree
-
-          files = Path('deploy-test/results/custom-ca-rotation').rglob('*.xml')
-          cases = [case for file in files for case in ElementTree.parse(file).iter('testcase')]
-          assert len(cases) == 6, f'Expected six assertions, found {len(cases)}'
-          assert all(len(case) == 0 or not any(child.tag in ('failure', 'error', 'skipped') for child in case) for case in cases)
-          print('PASS: all six CA rotation assertions')
-          PY
-
-      - name: Upload the tier result
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: junit-custom-ca-rotation
-          path: ca-tests/deploy-test/results/custom-ca-rotation/
-          if-no-files-found: ignore
-
   focused:
     name: ${{ matrix.shard }} focused tests
     strategy:
       fail-fast: false
       matrix:
         include:
-          - shard: services-1
-            filter: 'test(http_client_reload::tests::) | test(test_snapshot_and_reloaded_clients_enforce_the_same_policy)'
           - shard: services-2
             filter: 'test(crypto::digest::tests::sha256_matches_known_answers)'
     runs-on: ubuntu-24.04
@@ -130,16 +41,19 @@ jobs:
           tool: cargo-nextest@0.9.152
       - name: Install protoc
         run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
-      - name: Formatting and static checks
-        id: static
-        continue-on-error: true
-        if: matrix.shard == 'services-1'
+      - name: Add swap
         run: |
-          set -euo pipefail
-          cargo fmt --all -- --check
-          python3 scripts/ci/test-shards.py check
-          python3 scripts/ci/layering.py check
-          python3 scripts/ci/check-fail-open.py check
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "added a 12 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
+          fi
+          swapon --show
+          free -m
+
       - name: Run focused tests
         env:
           SHARD: ${{ matrix.shard }}
@@ -148,11 +62,3 @@ jobs:
           set -euo pipefail
           cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 8 --no-fail-fast --no-tests=fail --profile ci
 
-      - name: Repeat reload tests with ring
-        if: matrix.shard == 'services-1'
-        env:
-          AK_TLS_PROVIDER: ring
-        run: cargo nextest run --locked -p artifact-keeper-backend --lib --features test-shard-services-1 -E 'test(http_client_reload::tests::)' --no-tests=fail --profile ci
-      - name: Require static checks
-        if: steps.static.outcome == 'failure'
-        run: exit 1
