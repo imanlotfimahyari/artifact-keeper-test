@@ -1,4 +1,4 @@
-name: Grype refresh focused checks
+name: Grype v0.121.3 database smoke test
 on:
   push:
     branches: [validation/grype-7607]
@@ -28,7 +28,7 @@ jobs:
         run: |
           rustfmt --edition 2021 --check --config skip_children=true backend/src/services/grype_scanner/refresh.rs backend/src/services/grype_scanner.rs backend/src/main.rs
           python3 scripts/ci/test-shards.py check
-      - name: Exercise the exact refresh module and its four tests in isolation
+      - name: Validate staged import against the pinned Grype release
         run: |
           set -eu
           src="$PWD/backend/src"
@@ -66,5 +66,26 @@ jobs:
             sed -n '1166,1176p' "$src/services/grype_scanner.rs"
             echo 'pub fn new(_: String) -> Self { Self { db_probes: Default::default() } } }'
           } > src/services/grype_scanner.rs
-          RUSTFLAGS='--cfg ak_test_shard="services-1" -A unexpected_cfgs' cargo test --lib | tee results
-          grep -q '4 passed; 0 failed' results
+          curl --retry 2 -fsSL 'https://github.com/anchore/grype/releases/download/v0.121.3/grype_0.121.3_linux_amd64.tar.gz' -o grype.tar.gz
+          echo 'e9da18cc1429e786722e32161288103600efffd8e483c90761f90485bd1bec85  grype.tar.gz' | sha256sum -c -
+          tar xzf grype.tar.gz grype
+          export GRYPE_BINARY="$PWD/grype"
+          cat >> src/services/grype_scanner/refresh.rs <<'RUST'
+          #[tokio::test]
+          async fn real_grype_database_smoke() -> Result<()> {
+              let tmp = tempfile::tempdir()?;
+              let bin = std::env::var("GRYPE_BINARY")?;
+              let bin = Path::new(&bin);
+              let live = RwLock::new(0);
+              ensure!(refresh(bin, tmp.path(), &live).await?, "no DB installed");
+              let active = build(bin, tmp.path()).await?;
+              println!("Real Grype v6 DB validated after activation: {active}");
+              ensure!(*live.read().await == 1, "wrong generation");
+              ensure!(refresh(Path::new("/usr/bin/false"), tmp.path(), &live).await.is_err());
+              ensure!(build(bin, tmp.path()).await? == active, "lost active database");
+              ensure!(*live.read().await == 1, "failed update changed generation");
+              Ok(())
+          }
+          RUST
+          RUSTFLAGS='--cfg ak_test_shard="services-1" -A unexpected_cfgs' cargo test --lib -- --nocapture | tee results
+          grep -q '5 passed; 0 failed' results
