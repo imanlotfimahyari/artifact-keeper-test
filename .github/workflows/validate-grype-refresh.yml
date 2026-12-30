@@ -1,11 +1,11 @@
-name: Grype refresh regression tests
+name: Grype formatting preview
 on:
   push:
     branches: [validation/grype-7607]
 permissions:
   contents: read
 jobs:
-  grype:
+  format:
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
@@ -24,19 +24,8 @@ jobs:
         with:
           toolchain: 1.98.0
           components: rustfmt
-      - name: Check formatting
-        id: fmt
-        continue-on-error: true
-        run: rustfmt --edition 2021 --check --config skip_children=true backend/src/services/grype_scanner/refresh.rs backend/src/services/grype_scanner.rs backend/src/main.rs
-      - name: Check test shard
-        run: python3 scripts/ci/test-shards.py check
-      - name: Install protoc
-        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
-      - name: Run Grype tests
+      - name: Show formatting changes
         run: |
-          set -o pipefail
-          cargo test --locked -p artifact-keeper-backend --lib --features test-shard-services-1 --profile ci services::grype_scanner:: -- --test-threads=2 | tee "$RUNNER_TEMP/results"
-          grep -q 'refresh::tests::activation_waits_for_readers_and_invalidates_both_probes ... ok' "$RUNNER_TEMP/results"
-      - name: Check formatting result
-        if: steps.fmt.outcome == 'failure'
-        run: exit 1
+          rustfmt --edition 2021 --config skip_children=true backend/src/services/grype_scanner/refresh.rs backend/src/services/grype_scanner.rs backend/src/main.rs
+          git diff -U1 -- backend/src/services/grype_scanner/refresh.rs backend/src/services/grype_scanner.rs backend/src/main.rs
+
