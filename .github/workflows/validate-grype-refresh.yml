@@ -1,0 +1,42 @@
+name: Grype refresh regression tests
+on:
+  push:
+    branches: [validation/grype-7607]
+permissions:
+  contents: read
+jobs:
+  grype:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      SQLX_OFFLINE: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: 2a86317c89793121778fec4d80912e2fbfd7a446
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.0
+          components: rustfmt
+      - name: Check formatting
+        id: fmt
+        continue-on-error: true
+        run: rustfmt --edition 2021 --check --config skip_children=true backend/src/services/grype_scanner/refresh.rs backend/src/services/grype_scanner.rs backend/src/main.rs
+      - name: Check test shard
+        run: python3 scripts/ci/test-shards.py check
+      - name: Install protoc
+        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+      - name: Run Grype tests
+        run: |
+          set -o pipefail
+          cargo test --locked -p artifact-keeper-backend --lib --features test-shard-services-1 --profile ci services::grype_scanner:: -- --test-threads=2 | tee "$RUNNER_TEMP/results"
+          grep -q 'refresh::tests::activation_waits_for_readers_and_invalidates_both_probes ... ok' "$RUNNER_TEMP/results"
+      - name: Check formatting result
+        if: steps.fmt.outcome == 'failure'
+        run: exit 1
