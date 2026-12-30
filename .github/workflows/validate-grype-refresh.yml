@@ -1,11 +1,11 @@
-name: Grype formatting preview
+name: Grype refresh focused checks
 on:
   push:
     branches: [validation/grype-7607]
 permissions:
   contents: read
 jobs:
-  format:
+  grype:
     runs-on: ubuntu-24.04
     timeout-minutes: 65
     env:
@@ -18,14 +18,53 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
-          ref: 2a86317c89793121778fec4d80912e2fbfd7a446
+          ref: 30bea8ea0f3e69ad17a6bcf2b2c0d4bd78a3c506
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.98.0
           components: rustfmt
-      - name: Show formatting changes
+      - name: Check formatting and test placement
         run: |
-          rustfmt --edition 2021 --config skip_children=true backend/src/services/grype_scanner/refresh.rs backend/src/services/grype_scanner.rs backend/src/main.rs
-          git diff -U1 -- backend/src/services/grype_scanner/refresh.rs backend/src/services/grype_scanner.rs backend/src/main.rs
-
+          rustfmt --edition 2021 --check --config skip_children=true backend/src/services/grype_scanner/refresh.rs backend/src/services/grype_scanner.rs backend/src/main.rs
+          python3 scripts/ci/test-shards.py check
+      - name: Exercise the exact refresh module and its four tests in isolation
+        run: |
+          set -eu
+          src="$PWD/backend/src"
+          cd "$RUNNER_TEMP"
+          mkdir -p focused/src/services/grype_scanner
+          cd focused
+          cp "$src/services/grype_scanner/refresh.rs" src/services/grype_scanner/
+          cat > Cargo.toml <<'EOF'
+          [package]
+          name = "grype-refresh-check"
+          version = "0.1.0"
+          edition = "2021"
+          [dependencies]
+          rand = "0.10"
+          tempfile = "3.27"
+          serde_json = "1"
+          serde = { version = "1", features = ["derive"] }
+          anyhow = "1"
+          chrono = "0.4"
+          tracing = "0.1"
+          tokio = { version = "1.50", features = ["full"] }
+          EOF
+          echo 'mod config; mod services { pub mod scanner_service; pub mod grype_scanner; }' > src/lib.rs
+          sed -n '510,515p' "$src/config.rs" > src/config.rs
+          {
+            echo 'use std::time::{Instant,Duration}; use tokio::sync::RwLock; use serde::Deserialize; use chrono::{DateTime,Utc};'
+            echo '#[derive(Clone)]'
+            sed -n '1111,1136p' "$src/models/security.rs"
+            sed -n '7329p;7338,7368p;7592,7661p' "$src/services/scanner_service.rs"
+          } > src/services/scanner_service.rs
+          {
+            echo 'use std::{future::Future,path::{Path,PathBuf},time::{Duration,Instant,SystemTime},sync::Arc}; use super::scanner_service::*;'
+            sed -n '253,281p;737,746p;964,1138p' "$src/services/grype_scanner.rs"
+            echo 'pub struct GrypeScanner { db_probes: std::sync::Mutex<Arc<DbProbes>> }'
+            sed -n '1166,1176p' "$src/services/grype_scanner.rs"
+            echo 'pub fn new(_: String) -> Self { Self { db_probes: Default::default() } } }'
+          } > src/services/grype_scanner.rs
+          RUSTFLAGS='--cfg ak_test_shard="services-1" -A unexpected_cfgs' cargo test --lib | tee results
+          grep -q '4 passed; 0 failed' results
