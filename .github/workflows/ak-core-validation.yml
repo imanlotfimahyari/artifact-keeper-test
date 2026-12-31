@@ -1,4 +1,4 @@
-name: Measure OCI checkouts
+name: Verify core accounting
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -7,6 +7,23 @@ permissions:
   contents: read
 jobs:
   verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: ledger-services-1
+            rev: 9ffae85849be836b5bc1757867869eb3070aa34c
+            shard: services-1
+            filter: "test(proxy_catalog::) | test(proxy_cache_cap::) | test(proxy_cache_recatalog::) | test(quota::storage::)"
+          - label: ledger-services-2
+            rev: 9ffae85849be836b5bc1757867869eb3070aa34c
+            shard: services-2
+            filter: "test(usage_ledger_) | test(project_ledger_) | test(quota_admission_) | test(update_with_finite_quota)"
+          - label: ledger-handlers-1
+            rev: 9ffae85849be836b5bc1757867869eb3070aa34c
+            shard: handlers-1
+            filter: "test(backfill_usage_ledger) | test(ledger_backfill) | test(system_stats) | test(admin::tests::test_proxy)"
+    name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -20,7 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
-          ref: 5687a58d6f653cd2781bb358f397ab4e4a0dfaa9
+          ref: ${{ matrix.rev }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
@@ -67,36 +84,12 @@ jobs:
           for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
           sqlx migrate run --source backend/migrations > /tmp/migrations.log
           tail -10 /tmp/migrations.log
-      - name: Measure hosted blob GET
+      - name: Focused tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_FILTER: ${{ matrix.filter }}
         run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path("backend/src/api/handlers/oci_v2.rs")
-          s=p.read_text()
-          i=s.index('    async fn get_blob_streams_from_backend_with_size_bytes_content_length()')
-          a=s.index('        let app = fx.router_anon(router(None));',i)
-          b=s.index('        let req =',a)
-          c=s.index('        let status = resp.status();',b)
-          s=s[:a]+r'''        use std::sync::atomic::{AtomicUsize, Ordering};
-                  let count = std::sync::Arc::new(AtomicUsize::new(0));
-                  let observed = count.clone();
-                  let db = sqlx::postgres::PgPoolOptions::new()
-                      .min_connections(1)
-                      .max_connections(1)
-                      .before_acquire(move |_, _| {
-                          observed.fetch_add(1, Ordering::SeqCst);
-                          Box::pin(async { Ok(true) })
-                      })
-                      .connect_with(fx.pool.connect_options().as_ref().clone())
-                      .await
-                      .unwrap();
-                  let state = tdh::build_state(db.clone(), fx.storage_dir.to_str().unwrap());
-                  let app = tdh::router_anon(router(None), state);
-                  drop(db.acquire().await.unwrap());
-                  count.store(0, Ordering::SeqCst);
-          '''+s[b:c]+'        println!("OCI_CHECKOUTS={}",count.load(Ordering::SeqCst));\n'+s[c:]
-          p.write_text(s)
-          PY
-          cargo nextest run --locked -p artifact-keeper-backend --lib --features test-shard-handlers-3 -E 'test(get_blob_streams_from_backend_with_size_bytes_content_length) | test(test_get_blob_blocked_for_vulnerable_image_but_not_clean_one) | test(test_shared_blob_) | test(test_hosted_blob_reblock_) | test(report_mode_serves_an_unheld_blob)' --success-output immediate --no-tests=fail 2>&1 | tee /tmp/oci
-          grep 'OCI_CHECKOUTS=' /tmp/oci
+          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
+      - name: Check static result
+        if: steps.static.outcome == 'failure'
+        run: exit 1
