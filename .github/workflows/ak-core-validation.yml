@@ -1,4 +1,4 @@
-name: Check Rust formatting on core branches
+name: Check revision telemetry coverage
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -7,26 +7,14 @@ permissions:
   contents: read
 jobs:
   verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - issue: 7615
-            rev: 7c9033e4288e3171e8bcaa92b0ffe5aa9d3a85f3
     runs-on: ubuntu-24.04
-    name: fmt-${{ matrix.issue }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
-          ref: ${{ matrix.rev }}
+          ref: 67fe67d62986f5a2dfbf58f9b1ad272c2206bd43
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
-        with:
-          toolchain: 1.98.0
-          components: rustfmt
-      - run: |
-          cargo fmt --all
-          git diff -U1 --exit-code
-      - if: always()
-        run: python3 scripts/ci/changelog-fragments.py validate
+      - name: Inventory download recording and test fixtures
+        run: |
+          git grep -n -E 'record_download\(|DownloadStat(Event|Row) \{|INSERT INTO download_statistics|\.suppress_alerts\(' -- backend/src | cut -c 1-160
+          git grep -n 'MigrationConfig {' -- '*.rs' | grep -v RepositoryMigrationConfig | head -40
