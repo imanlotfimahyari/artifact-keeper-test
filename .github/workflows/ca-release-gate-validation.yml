@@ -1,4 +1,4 @@
-name: Verify installed TLS providers on e2b0420c
+name: Check opt-in CA diagnostics da6f9b0c
 
 on:
   push:
@@ -9,110 +9,75 @@ permissions:
   contents: read
 
 jobs:
-  providers:
+  focused:
+    name: ${{ matrix.label }}
     strategy:
       fail-fast: false
       matrix:
-        provider: [aws-lc-rs, ring, fips]
+        include:
+          - label: Detailed health
+            ref: da6f9b0c116242e15ec53d5e2b97db7c29a60fa9
+            shard: handlers-1
+            filter: 'test(test_gate_detailed_health_fields_) | test(test_health_response_)'
+          - label: CA snapshot
+            ref: da6f9b0c116242e15ec53d5e2b97db7c29a60fa9
+            shard: services-1
+            filter: 'test(http_client_reload::tests::)'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     env:
-      BACKEND_SHA: e2b0420cf2aeacc659caf03de016e20832d9b5db
-      AK_TLS_PROVIDER: ${{ matrix.provider }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '10'
+      SQLX_OFFLINE: 'true'
     steps:
-      - name: Check out backend PR 5194
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
-          ref: e2b0420cf2aeacc659caf03de016e20832d9b5db
+          ref: ${{ matrix.ref }}
           persist-credentials: false
-
-      - name: Verify the backend revision
-        run: test "$(git rev-parse HEAD)" = "$BACKEND_SHA"
-
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.98.0
-      - name: Isolate the unchanged reload and digest modules
+          components: rustfmt
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Install protoc
+        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "added a 12 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
+          fi
+          swapon --show
+          free -m
+
+      - name: Formatting and static checks
+        id: static
+        continue-on-error: true
+        if: matrix.shard == 'services-1'
         run: |
           set -euo pipefail
-          mkdir -p probe/src
-          cp Cargo.lock probe/
-          cp -r backend/src/services/http_client_reload{,.rs} backend/src/crypto probe/src/
-          if [ "$AK_TLS_PROVIDER" != fips ]; then cp backend/src/tls_provider.rs probe/src/; fi
-          cd probe
-          cat > Cargo.toml <<'EOF'
-          [workspace]
-          [package]
-          name = "reload-provider-check"
-          version = "0.1.0"
-          edition = "2024"
-          [features]
-          fips = ["aws-lc-rs/fips", "rustls/fips"]
-          [dependencies]
-          aws-lc-rs = "1.18"
-          rustls = { version = "0.23", default-features = false, features = ["ring", "aws_lc_rs", "std", "tls12"] }
-          reqwest = { version = "0.13", features = ["json", "stream", "form"] }
-          tokio = { version = "1", features = ["full"] }
-          tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
-          rcgen = "0.14"
-          tempfile = "3"
-          hex = "0.4"
-          tracing = "0.1"
-          tracing-subscriber = "0.3"
-          metrics = "0.24"
-          metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
-          EOF
-          cat > build.rs <<'EOF'
-          fn main() {
-              println!("cargo:rustc-cfg=ak_test_shard=\"services-1\"");
-              println!("cargo:rustc-cfg=ak_test_shard=\"services-2\"");
-          }
-          EOF
-          cat > src/lib.rs <<'EOF'
-          #![allow(unexpected_cfgs, dead_code)]
-          mod crypto;
-          mod http_client_reload;
-          #[cfg(not(feature = "fips"))]
-          mod tls_provider;
-
-          #[test]
-          fn a_install_provider() {
-              assert!(rustls::crypto::CryptoProvider::get_default().is_none());
-              #[cfg(feature = "fips")]
-              {
-                  assert_eq!(std::env::var("AK_TLS_PROVIDER").unwrap(), "fips");
-                  rustls::crypto::default_fips_provider().install_default().unwrap();
-                  assert!(aws_lc_rs::try_fips_mode().is_ok());
-                  assert!(rustls::crypto::CryptoProvider::get_default().unwrap().fips());
-              }
-              #[cfg(not(feature = "fips"))]
-              {
-                  let installed = tls_provider::install_process_provider().unwrap();
-                  assert_eq!(installed.kind.as_str(), std::env::var("AK_TLS_PROVIDER").unwrap());
-              }
-          }
-
-          #[test]
-          fn z_verify_provider() {
-              let installed = rustls::crypto::CryptoProvider::get_default().unwrap();
-              assert_eq!(installed.fips(), cfg!(feature = "fips"));
-              #[cfg(feature = "fips")]
-              assert!(aws_lc_rs::try_fips_mode().is_ok());
-          }
-          EOF
-      - name: Verify provider before and after the single-process TLS tests
-        working-directory: probe
+          cargo fmt --all -- --check
+          python3 scripts/ci/test-shards.py check
+          python3 scripts/ci/layering.py check
+          python3 scripts/ci/check-fail-open.py check
+      - name: Run focused tests
         env:
-          CARGO_PROFILE_TEST_DEBUG: '0'
-          CARGO_BUILD_JOBS: '4'
+          SHARD: ${{ matrix.shard }}
+          TEST_FILTER: ${{ matrix.filter }}
         run: |
           set -euo pipefail
-          args=()
-          if [ "$AK_TLS_PROVIDER" = fips ]; then args+=(--features fips); fi
-          cargo test --lib "${args[@]}" -- --test-threads=1 --skip tls_provider:: | tee results.log
-          test "$(grep '^test ' results.log | head -1)" = "test a_install_provider ... ok"
-          test "$(grep '^test .* \.\.\. ' results.log | tail -1)" = "test z_verify_provider ... ok"
-          test "$(grep -c '^test http_client_reload::tests::.* ok$' results.log)" -eq 20
-          grep -F 'test crypto::digest::tests::sha256_matches_known_answers ... ok' results.log
-          echo "Verified $AK_TLS_PROVIDER before and after all 20 CA tests and digest known answers"
+          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 8 --no-fail-fast --no-tests=fail --profile ci
+
+      - name: Require static checks
+        if: steps.static.outcome == 'failure'
+        run: exit 1
