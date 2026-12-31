@@ -1,4 +1,4 @@
-name: Check Rust formatting on core branches
+name: Verify core authchecks
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -11,14 +11,28 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - issue: 4132
-            rev: 7d716056c1530877fd47f2ba50ba4727d7fc93a7
-          - issue: 6631
-            rev: 9ecee6cc99b3529371f9946207db75c2dee4ab4b
-          - issue: 7639
-            rev: 340b2265971f0b1030c1bfc20d2ddec9faede215
+          - label: 4132-router
+            rev: 9c00c92af093edf8f368b1c434533f1af23d9ab8
+            shard: router
+            filter: "test(4132) | test(kubernetes_exchange_is_read_only) | test(non_kubernetes_exchange_keeps) | test(credential_shape) | test(admin_provider_and_mapping_crud_roundtrip) | test(an_exchanged_credential_cannot_mint_an_api_token)"
+          - label: 6818-router
+            rev: 2559f0ad4032c0dc12b375b9d371f78e1191219d
+            shard: router
+            filter: "test(registry_limiters_refuse_through_the_production_router_6401) | test(registry_limiter_runs_after_visibility_auth) | test(oci_registry_limiter_runs_inside_quota_precheck)"
+          - label: 6818-handlers-3
+            rev: 2559f0ad4032c0dc12b375b9d371f78e1191219d
+            shard: handlers-3
+            filter: "test(oci_limiter_) | test(oci_rate_limit_bypass_paths_are_narrow) | test(registry_auth_from_verified_claims)"
+    name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
-    name: fmt-${{ matrix.issue }}
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '10'
+      SQLX_OFFLINE: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -29,8 +43,53 @@ jobs:
         with:
           toolchain: 1.98.0
           components: rustfmt
-      - run: |
-          cargo fmt --all
-          git diff -U1 --exit-code
-      - if: always()
-        run: python3 scripts/ci/changelog-fragments.py validate
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+        with:
+          tool: cargo-nextest@0.9.152,sqlx-cli@0.9.1
+      - name: Install protoc
+        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "added a 12 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
+          fi
+          swapon --show
+          free -m
+
+      - name: Check formatting and repository rules
+        id: static
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo fmt --all -- --check || rc=1
+          python3 scripts/ci/test-shards.py check || rc=1
+          python3 scripts/ci/layering.py check || rc=1
+          python3 scripts/ci/check-fail-open.py check || rc=1
+          python3 scripts/ci/changelog-fragments.py validate || rc=1
+          bash scripts/ci/check-duplicate-migrations.sh || rc=1
+          exit "$rc"
+      - name: Start disposable PostgreSQL 18
+        run: |
+          set -euo pipefail
+          pw="$(openssl rand -hex 20)"
+          echo "::add-mask::$pw"
+          docker run -d --name db -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=artifact_registry ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
+          export DATABASE_URL="postgresql://postgres:$pw@localhost:5432/artifact_registry"
+          echo "DATABASE_URL=$DATABASE_URL" >> "$GITHUB_ENV"
+          for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
+          sqlx migrate run --source backend/migrations > /tmp/migrations.log
+          tail -10 /tmp/migrations.log
+      - name: Focused tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_FILTER: ${{ matrix.filter }}
+        run: |
+          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
+      - name: Check static result
+        if: steps.static.outcome == 'failure'
+        run: exit 1
