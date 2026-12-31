@@ -1,4 +1,4 @@
-name: Validate core 7346
+name: Validate core 6818
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
-          ref: f5d1d0f2721d5d8e16df8ce0d7be138c57245f40
+          ref: 2559f0ad4032c0dc12b375b9d371f78e1191219d
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
@@ -67,46 +67,10 @@ jobs:
           for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
           sqlx migrate run --source backend/migrations > /tmp/migrations.log
           tail -10 /tmp/migrations.log
-      - name: Verify repository index plans on a skewed catalogue
-        run: |
-          set -euo pipefail
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 <<'SQL' | tee /tmp/plans
-          CREATE SCHEMA bench;
-          SET search_path=bench;
-          CREATE TABLE manifest_blob_refs (manifest_digest text, blob_digest text, repository_id uuid, kind text, PRIMARY KEY(manifest_digest,blob_digest,repository_id));
-          CREATE INDEX idx_blob ON manifest_blob_refs(blob_digest);
-          CREATE TABLE oci_tags (repository_id uuid, name text, tag text, manifest_digest text, UNIQUE(repository_id,name,tag));
-          CREATE INDEX idx_tag ON oci_tags(manifest_digest);
-          CREATE TABLE oci_manifest_refs (parent_digest text, child_digest text, repository_id uuid, PRIMARY KEY(parent_digest,child_digest,repository_id));
-          CREATE INDEX idx_child ON oci_manifest_refs(child_digest);
-          INSERT INTO manifest_blob_refs(manifest_digest,blob_digest,repository_id,kind)
-          SELECT md5(i::text), 'common', md5((i%1000)::text)::uuid,'config' FROM generate_series(1,300000) i;
-          INSERT INTO oci_tags(repository_id,name,tag,manifest_digest)
-          SELECT repository_id,manifest_digest,'latest','common' FROM manifest_blob_refs;
-          INSERT INTO oci_manifest_refs(repository_id,parent_digest,child_digest)
-          SELECT repository_id,manifest_digest,'common' FROM manifest_blob_refs;
-          VACUUM ANALYZE manifest_blob_refs;
-          VACUUM ANALYZE oci_tags;
-          VACUUM ANALYZE oci_manifest_refs;
-          EXPLAIN (ANALYZE, BUFFERS) SELECT manifest_digest FROM manifest_blob_refs WHERE repository_id=md5('9')::uuid AND blob_digest='common';
-          EXPLAIN (ANALYZE, BUFFERS) SELECT 1 FROM manifest_blob_refs WHERE repository_id=md5('9')::uuid AND manifest_digest=md5('9');
-          EXPLAIN (ANALYZE, BUFFERS) SELECT 1 FROM oci_tags WHERE repository_id=md5('9')::uuid AND manifest_digest='common';
-          EXPLAIN (ANALYZE, BUFFERS) SELECT 1 FROM oci_manifest_refs WHERE repository_id=md5('9')::uuid AND child_digest='common';
-          \i backend/migrations/511_idx_mbr_repo_blob_mf.sql
-          \i backend/migrations/512_idx_mbr_repo_manifest.sql
-          \i backend/migrations/513_idx_oci_tags_repo_manifest.sql
-          \i backend/migrations/514_idx_oci_manifest_refs_repo_child.sql
-          EXPLAIN (ANALYZE, BUFFERS) SELECT manifest_digest FROM manifest_blob_refs WHERE repository_id=md5('9')::uuid AND blob_digest='common';
-          EXPLAIN (ANALYZE, BUFFERS) SELECT 1 FROM manifest_blob_refs WHERE repository_id=md5('9')::uuid AND manifest_digest=md5('9');
-          EXPLAIN (ANALYZE, BUFFERS) SELECT 1 FROM oci_tags WHERE repository_id=md5('9')::uuid AND manifest_digest='common';
-          EXPLAIN (ANALYZE, BUFFERS) SELECT 1 FROM oci_manifest_refs WHERE repository_id=md5('9')::uuid AND child_digest='common';
-          DROP SCHEMA bench CASCADE;
-          SQL
-          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "SELECT indexname, indexdef FROM pg_indexes WHERE indexname IN ('idx_mbr_repo_blob_mf','idx_mbr_repo_manifest','idx_oci_tags_repo_manifest','idx_oci_manifest_refs_repo_child')"
       - name: Focused tests
         env:
           SHARD: services-2
-          TEST_FILTER: 'test(migration_safety::tests::) | test(concurrent_index_migrations_table) | test(every_concurrent_index_migration) | test(invalid_concurrent_index_)'
+          TEST_FILTER: 'test(middleware::rate_limit::tests::registry_)'
         run: |
           cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
       - name: Check static result
