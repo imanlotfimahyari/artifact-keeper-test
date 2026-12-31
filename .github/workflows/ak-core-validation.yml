@@ -1,4 +1,4 @@
-name: Verify core meter
+name: Verify core exposure
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -11,14 +11,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: 6631-services-1
-            rev: 9ecee6cc99b3529371f9946207db75c2dee4ab4b
-            shard: services-1
-            filter: "test(6631) | test(test_record_download_)"
-          - label: 6631-handlers-2
-            rev: 9ecee6cc99b3529371f9946207db75c2dee4ab4b
-            shard: handlers-2
-            filter: "test(test_download_artifact_local_streams_body_with_headers) | test(generic_download_serves_docker_manifest_5594_db) | test(the_gate_runs_before_the_presigned_redirect_and_the_revision_read) | test(corrupted_object_is_a_502_on_the_generic_route) | test(test_repositories_download_artifact_local_streams_1608)"
+          - label: 7639-handlers-1
+            rev: 340b2265971f0b1030c1bfc20d2ddec9faede215
+            shard: handlers-1
+            filter: "test(7639) | test(test_blast_radius_) | test(test_accessible_users_)"
+          - label: 6978-handlers-1
+            rev: 4284de5919a297b56d8c8075d60424f6a7b78221
+            shard: handlers-1
+            filter: "test(test_approve_failing_after_the_copy_leaves_nothing_behind) | test(test_approval_allows_what_promotion_only_warns_about_5153) | test(test_two_approves_racing_promote_once_formal) | test(approval_refuses_another_copy_of_a_stored_pypi_file)"
     name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
