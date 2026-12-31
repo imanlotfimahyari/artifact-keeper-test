@@ -1,4 +1,4 @@
-name: Compare main with the final PR 7730 commit
+name: Verify PR 7730 recheck
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -7,17 +7,31 @@ permissions:
   contents: read
 jobs:
   verify:
-    name: ${{ matrix.label }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: current-main
-            repo: artifact-keeper/artifact-keeper
-            rev: 93460e2c082c872e7fd91ff15579bc3f6e2b1db9
-          - label: checkout-reuse
-            repo: imanlotfimahyari/artifact-keeper
+          - label: service-gates
             rev: 471490271c105e9d914ab50133b05f86ce5b859e
+            shard: services-1
+            filter: "test(6631) | test(quarantine_service::) | test(test_download_blocked_) | test(oci_manifests::) | test(test_4832_concurrent_uploads_) | test(test_concurrent_uploads_cannot_over_admit_quota) | test(overwrite_is_refused_by_the_download_route)"
+          - label: hosted
+            rev: 471490271c105e9d914ab50133b05f86ce5b859e
+            shard: handlers-2
+            filter: "test(test_put_and_serve_local_artifact_roundtrip) | test(stored_rows_of_a_scanning_remote_are_gated_4514) | test(record_redirect_download_) | test(test_hosted_download_etag_) | test(test_virtual_repo_hosted_member_download_is_recorded) | test(test_download_artifact_local) | test(test_download_artifact_local_streams_body_with_headers) | test(generic_download_serves_docker_manifest_5594_db) | test(the_gate_runs_before_the_presigned_redirect_and_the_revision_read) | test(corrupted_object_is_a_502_on_the_generic_route) | test(test_repositories_download_artifact_local_streams_1608) | test(test_require_visible_) | test(test_download_artifact_local_) | test(out_of_token_scope) | test(generic_download_gates_proxy_cache_rows) | test(download_artifact_refuses_before_any_proxied_serve)"
+          - label: oci
+            rev: 471490271c105e9d914ab50133b05f86ce5b859e
+            shard: handlers-3
+            filter: "test(get_blob_streams_from_backend_with_size_bytes_content_length) | test(test_get_blob_blocked_for_vulnerable_image_but_not_clean_one) | test(test_shared_blob_) | test(test_hosted_blob_reblock_) | test(report_mode_serves_an_unheld_blob) | test(blob_scope_) | test(test_blob_with_no_scan_history) | test(blob_via_virtual_) | test(get_blob_)"
+          - label: combined-hosted
+            rev: 471490271c105e9d914ab50133b05f86ce5b859e
+            shard: handlers-2
+            filter: "test(test_put_and_serve_local_artifact_roundtrip) | test(stored_rows_of_a_scanning_remote_are_gated_4514) | test(record_redirect_download_) | test(test_hosted_download_etag_) | test(test_virtual_repo_hosted_member_download_is_recorded) | test(test_download_artifact_local) | test(test_download_artifact_local_streams_body_with_headers) | test(generic_download_serves_docker_manifest_5594_db) | test(the_gate_runs_before_the_presigned_redirect_and_the_revision_read) | test(corrupted_object_is_a_502_on_the_generic_route) | test(test_repositories_download_artifact_local_streams_1608) | test(test_require_visible_) | test(test_download_artifact_local_) | test(out_of_token_scope) | test(generic_download_gates_proxy_cache_rows) | test(download_artifact_refuses_before_any_proxied_serve)"
+          - label: combined-service
+            rev: 471490271c105e9d914ab50133b05f86ce5b859e
+            shard: services-1
+            filter: "test(6631) | test(7639) | test(download_event_dispatch::tests::) | test(test_enforce_download_gate_)"
+    name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -30,19 +44,26 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: ${{ matrix.repo }}
+          repository: imanlotfimahyari/artifact-keeper
           ref: ${{ matrix.rev }}
           persist-credentials: false
           fetch-depth: 0
-      - name: Test the final PR code with the same main revision
-        if: matrix.label == 'checkout-reuse'
+      - name: Apply to main and check compatibility with PR 7735
+        env:
+          LABEL: ${{ matrix.label }}
         run: |
+          set -euo pipefail
           git config user.name "Integration check"
           git config user.email "ci@example.invalid"
-          git fetch --no-tags origin 0b73c2f70bb4e92e5072dcb6149a2da79549cbf2
-          git checkout --detach 0b73c2f70bb4e92e5072dcb6149a2da79549cbf2
+          git fetch --no-tags origin a87d98c46ac759e27dbf7b5b24626dc690a019a8
+          git checkout --detach a87d98c46ac759e27dbf7b5b24626dc690a019a8
           git fetch --no-tags https://github.com/artifact-keeper/artifact-keeper.git 93460e2c082c872e7fd91ff15579bc3f6e2b1db9
           git merge --no-edit --no-ff 93460e2c082c872e7fd91ff15579bc3f6e2b1db9
+          if [[ "$LABEL" == combined-* ]]; then
+            git fetch --no-tags origin 0348a85e6c1074c481cf4809b38a7e9cade70b07
+            git merge --no-edit --no-ff 0348a85e6c1074c481cf4809b38a7e9cade70b07
+          fi
+          git diff --check 93460e2c082c872e7fd91ff15579bc3f6e2b1db9 HEAD
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.98.0
@@ -65,6 +86,19 @@ jobs:
           swapon --show
           free -m
 
+      - name: Check formatting and repository rules
+        id: static
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo fmt --all || rc=1
+          git diff -U1 --exit-code || rc=1
+          python3 scripts/ci/test-shards.py check || rc=1
+          python3 scripts/ci/layering.py check || rc=1
+          python3 scripts/ci/check-fail-open.py check || rc=1
+          python3 scripts/ci/changelog-fragments.py validate || rc=1
+          bash scripts/ci/check-duplicate-migrations.sh || rc=1
+          exit "$rc"
       - name: Start disposable PostgreSQL 18
         run: |
           set -euo pipefail
@@ -76,55 +110,12 @@ jobs:
           for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
           sqlx migrate run --source backend/migrations > /tmp/migrations.log
           tail -10 /tmp/migrations.log
-      - name: Measure saturated generic GET
+      - name: Focused tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_FILTER: ${{ matrix.filter }}
         run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path("backend/src/api/handlers/repositories.rs")
-          s=p.read_text()
-          i=s.index('    async fn test_download_artifact_local_streams_body_with_headers()')
-          a=s.index('        .await;',s.index('tdh::seed_artifact(',i))+len('        .await;')
-          b=s.index('\n    }',a)+6
-          prefix=s[i:a].replace('test_download_artifact_local_streams_body_with_headers','bench_saturated_get')
-          s=s[:b]+'\n    #[tokio::test]\n'+prefix+'\n'+r'''        let db = sqlx::postgres::PgPoolOptions::new()
-                      .min_connections(2).max_connections(2)
-                      .connect_with(fx.pool.connect_options().as_ref().clone()).await.unwrap();
-                  let state = tdh::build_state(db.clone(), fx.storage_dir.to_str().unwrap());
-                  let router = tdh::router_with_auth(download_router(), state, tdh::make_auth(fx.user_id, &fx.username));
-                  use tower::ServiceExt;
-                  let mut jobs = vec![];
-                  for _ in 0..4 {
-                      let pool = db.clone();
-                      jobs.push(tokio::spawn(async move {
-                          loop {
-                              sqlx::query("SELECT pg_sleep(0.005)").execute(&pool).await.unwrap();
-                          }
-                      }));
-                  }
-                  for trial in 1..=3 {
-                  let mut samples = Vec::new();
-                  for n in 0..65 {
-                      let req = tdh::get(format!("/{}/download/foo/bar.bin", fx.repo_key));
-                      let started = std::time::Instant::now();
-                      let response = router.clone().oneshot(req).await.unwrap();
-                      assert_eq!(response.status(), axum::http::StatusCode::OK);
-                      let hdr = started.elapsed().as_micros();
-                      let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                      assert_eq!(&bytes[..],body_bytes);
-                      if n >= 5 { samples.push((hdr,started.elapsed().as_micros())); }
-                  }
-                  
-                  samples.sort_unstable();
-                  let h95=samples[56].0;
-                  samples.sort_unstable_by_key(|x|x.1);
-                  println!("SATURATED count=60 headers_p95_us={h95} body_p95_us={} trial={trial}", samples[56].1);
-                  }
-                  for job in jobs {job.abort();}
-                  fx.teardown().await;
-              }
-          '''+s[b:]
-          p.write_text(s)
-          PY
-          cargo nextest run --locked -p artifact-keeper-backend --lib --features test-shard-handlers-2 -E 'test(bench_saturated_get) | test(test_download_artifact_local_streams_body_with_headers) | test(the_gate_runs_before_the_presigned_redirect_and_the_revision_read) | test(generic_download_serves_docker_manifest_5594_db) | test(download_artifact_refuses_before_any_proxied_serve)' --test-threads 1 --success-output immediate --no-tests=fail 2>&1 | tee /tmp/generic
-          grep 'SATURATED count=60' /tmp/generic
+          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
+      - name: Check static result
+        if: steps.static.outcome == 'failure'
+        run: exit 1
