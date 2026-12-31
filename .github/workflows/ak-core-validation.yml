@@ -1,4 +1,4 @@
-name: Verify core revisioncheck
+name: Verify core advroutes
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -11,22 +11,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: 7639-services-1
-            rev: cd72f135e75890069d2318d02837b42f03cbca3d
-            shard: services-1
-            filter: "test(7639) | test(download_event_dispatch::tests::) | test(test_record_download_)"
-          - label: 7639-handlers-1
-            rev: cd72f135e75890069d2318d02837b42f03cbca3d
-            shard: handlers-1
-            filter: "test(admin_security::tests::)"
-          - label: 7639-handlers-2
-            rev: cd72f135e75890069d2318d02837b42f03cbca3d
-            shard: handlers-2
-            filter: "test(record_redirect_download_) | test(test_hosted_download_etag_) | test(test_virtual_repo_hosted_member_download_is_recorded) | test(test_download_artifact_local)"
-          - label: 7639-handlers-3
-            rev: cd72f135e75890069d2318d02837b42f03cbca3d
-            shard: handlers-3
-            filter: "test(test_get_manifest_) | test(test_pull_) | test(7246)"
+          - label: 7640-router
+            rev: bfbc5fd48a6ccacd00621b68cb40d12e33ac95c3
+            shard: router
+            filter: "test(route_inventory::)"
     name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
