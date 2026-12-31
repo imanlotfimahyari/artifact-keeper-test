@@ -1,4 +1,4 @@
-name: Validate core 6430
+name: Verify core meter
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -10,11 +10,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: [async-first, sync-first]
+        include:
+          - label: 6631-services-1
+            rev: 9ecee6cc99b3529371f9946207db75c2dee4ab4b
+            shard: services-1
+            filter: "test(6631) | test(test_record_download_)"
+          - label: 6631-handlers-2
+            rev: 9ecee6cc99b3529371f9946207db75c2dee4ab4b
+            shard: handlers-2
+            filter: "test(test_download_artifact_local_streams_body_with_headers) | test(generic_download_serves_docker_manifest_5594_db) | test(the_gate_runs_before_the_presigned_redirect_and_the_revision_read) | test(corrupted_object_is_a_502_on_the_generic_route) | test(test_repositories_download_artifact_local_streams_1608)"
+    name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      BASELINE_ORDER: ${{ matrix.order }}
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_BUILD_JOBS: '4'
@@ -25,7 +33,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
-          ref: 23b8a0b5d74043a62e0f1b762b02eff645232f61
+          ref: ${{ matrix.rev }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
@@ -36,6 +44,31 @@ jobs:
           tool: cargo-nextest@0.9.152,sqlx-cli@0.9.1
       - name: Install protoc
         run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "added a 12 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
+          fi
+          swapon --show
+          free -m
+
+      - name: Check formatting and repository rules
+        id: static
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo fmt --all -- --check || rc=1
+          python3 scripts/ci/test-shards.py check || rc=1
+          python3 scripts/ci/layering.py check || rc=1
+          python3 scripts/ci/check-fail-open.py check || rc=1
+          python3 scripts/ci/changelog-fragments.py validate || rc=1
+          bash scripts/ci/check-duplicate-migrations.sh || rc=1
+          exit "$rc"
       - name: Start disposable PostgreSQL 18
         run: |
           set -euo pipefail
@@ -47,11 +80,12 @@ jobs:
           for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
           sqlx migrate run --source backend/migrations > /tmp/migrations.log
           tail -10 /tmp/migrations.log
-      - name: Compare proxy ledger strategies
+      - name: Focused tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_FILTER: ${{ matrix.filter }}
         run: |
-          set -euo pipefail
-          export PGHOST=localhost PGPORT=5432 PGUSER=postgres
-          export PGPASSWORD="${DATABASE_URL#postgresql://postgres:}"
-          export PGPASSWORD="${PGPASSWORD%%@*}"
-          command -v pgbench
-          bash scripts/bench/proxy-ledger/bench.sh
+          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
+      - name: Check static result
+        if: steps.static.outcome == 'failure'
+        run: exit 1
