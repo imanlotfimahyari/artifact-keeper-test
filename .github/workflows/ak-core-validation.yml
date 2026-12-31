@@ -1,4 +1,4 @@
-name: Verify migration migrun
+name: Validate migration destination approvals
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -11,14 +11,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: 7615-handlers-3
+          - label: migration-reuse
             rev: f607877ede3ba962e8c3bce826923156882dddcc
-            shard: handlers-3
-            filter: "test(handlers::migration::)"
-          - label: 7615-services-1
-            rev: f607877ede3ba962e8c3bce826923156882dddcc
-            shard: services-1
-            filter: "test(migration_worker::) | test(migration_service::) | test(models::migration::)"
+            harness: dcb2c57b4d8102a81ae66137133ca1246f87496b
     name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -34,19 +29,14 @@ jobs:
         with:
           repository: imanlotfimahyari/artifact-keeper
           ref: ${{ matrix.rev }}
-          persist-credentials: false
           fetch-depth: 0
-      - name: Apply to main
-        env:
-          LABEL: ${{ matrix.label }}
-        run: |
-          set -euo pipefail
-          git config user.name "Integration check"
-          git config user.email "ci@example.invalid"
-          git fetch --no-tags origin 070eef7690690c14d837d4be6766f3bb4a9a8798
-          git checkout --detach 070eef7690690c14d837d4be6766f3bb4a9a8798
-          git fetch --no-tags https://github.com/artifact-keeper/artifact-keeper.git 93460e2c082c872e7fd91ff15579bc3f6e2b1db9
-          git merge --no-edit --no-ff 93460e2c082c872e7fd91ff15579bc3f6e2b1db9
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper-test
+          ref: ${{ matrix.harness }}
+          path: harness
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.98.0
@@ -69,36 +59,108 @@ jobs:
           swapon --show
           free -m
 
-      - name: Check formatting and repository rules
-        id: static
-        continue-on-error: true
+      - name: Check candidate on upstream main
         run: |
-          rc=0
-          cargo fmt --all || rc=1
-          git diff -U1 --exit-code || rc=1
-          python3 scripts/ci/test-shards.py check || rc=1
-          python3 scripts/ci/layering.py check || rc=1
-          python3 scripts/ci/check-fail-open.py check || rc=1
-          python3 scripts/ci/changelog-fragments.py validate || rc=1
-          bash scripts/ci/check-duplicate-migrations.sh || rc=1
-          exit "$rc"
+          git config user.name "Integration check"
+          git config user.email "ci@example.invalid"
+          git fetch --no-tags origin 070eef7690690c14d837d4be6766f3bb4a9a8798
+          git checkout --detach 070eef7690690c14d837d4be6766f3bb4a9a8798
+          git fetch --no-tags https://github.com/artifact-keeper/artifact-keeper.git 93460e2c082c872e7fd91ff15579bc3f6e2b1db9
+          git merge --no-edit --no-ff 93460e2c082c872e7fd91ff15579bc3f6e2b1db9
+      - name: Build backend
+        run: cargo build --locked -p artifact-keeper-backend --bin artifact-keeper
       - name: Start disposable PostgreSQL 18
         run: |
           set -euo pipefail
           pw="$(openssl rand -hex 20)"
           echo "::add-mask::$pw"
-          docker run -d --name db -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=artifact_registry ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
-          export DATABASE_URL="postgresql://postgres:$pw@localhost:5432/artifact_registry"
+          docker run -d --name db -p 127.0.0.1:5432:5432 -e POSTGRES_USER=registry -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=artifact_registry ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
+          export DATABASE_URL="postgresql://registry:$pw@localhost:5432/artifact_registry"
           echo "DATABASE_URL=$DATABASE_URL" >> "$GITHUB_ENV"
           for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
           sqlx migrate run --source backend/migrations > /tmp/migrations.log
           tail -10 /tmp/migrations.log
-      - name: Focused tests
+      - name: Exercise disposable filesystem deployment
         env:
-          SHARD: ${{ matrix.shard }}
-          TEST_FILTER: ${{ matrix.filter }}
+          CHECK: ${{ matrix.label }}
         run: |
-          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
-      - name: Check static result
-        if: steps.static.outcome == 'failure'
-        run: exit 1
+          set -euo pipefail
+          export BIND_ADDRESS=127.0.0.1:8080 BASE_URL=http://127.0.0.1:8080 DB_CONTAINER=db
+          export ADMIN_PASS="Aa1!$(openssl rand -hex 18)" JWT_SECRET="$(openssl rand -hex 48)"
+          echo "::add-mask::$ADMIN_PASS"
+          echo "::add-mask::$JWT_SECRET"
+          export ADMIN_PASSWORD="$ADMIN_PASS" ADMIN_USER=admin
+          export STORAGE_BACKEND=filesystem STORAGE_PATH="$RUNNER_TEMP/objects"
+          export COMMON_SH="$PWD/harness/tests/lib/common.sh" RELEASE_GATE=1
+          export JUNIT_OUTPUT_DIR="$RUNNER_TEMP/results"
+          mkdir -p "$STORAGE_PATH" "$JUNIT_OUTPUT_DIR"
+          tiers="$PWD/harness/deploy-test/harness/tiers"
+          start() {
+            target/debug/artifact-keeper > /tmp/ak.log 2>&1 &
+            pid=$!
+            for i in {1..100}; do
+              if curl -sf "$BASE_URL/health" >/dev/null; then return; fi
+              kill -0 "$pid" || break
+              sleep 1
+            done
+            grep -Ei 'error|panicked' /tmp/ak.log | grep -Eiv 'secret|token|key|password|://' | tail -4 || true
+            exit 1
+          }
+          stop() { kill "$pid" || true; wait "$pid" || true; }
+          export RATE_LIMIT_ENABLED=false
+          export UPSTREAM_ALLOW_PRIVATE_IPS=true
+          export MIGRATION_ENCRYPTION_KEY="$(openssl rand -hex 32)"
+          echo "::add-mask::$MIGRATION_ENCRYPTION_KEY"
+          export DTF_DIR="$PWD/harness/deploy-test"
+          export MOCK_REPOS=dtf-reuse:generic MOCK_PORT=18090 MOCK_CATALOG_DIR="$RUNNER_TEMP/catalog"
+          mkdir -p "$MOCK_CATALOG_DIR/dtf-reuse"
+          echo fixture > "$MOCK_CATALOG_DIR/dtf-reuse/sample.bin"
+          bridge=$(docker network inspect bridge -f '{{(index .IPAM.Config 0).Gateway}}')
+          echo "::add-mask::$bridge"
+          sed "s/\"0.0.0.0\", PORT/\"$bridge\", PORT/" "$tiers/migration-package-catalog/fixtures/mock_artifactory.py" > "$RUNNER_TEMP/source.py"
+          python3 "$RUNNER_TEMP/source.py" > /tmp/mock.log 2>&1 &
+          mock_pid=$!
+          start
+          trap 'stop; kill "$mock_pid" || true' EXIT
+          source "$COMMON_SH"
+          auth_admin
+          echo "::add-mask::$ADMIN_TOKEN"
+          source "$DTF_DIR/harness/lib/migration_reuse.sh"
+          aj() {
+            local args=()
+            if [ -n "${3:-}" ]; then args=(-H 'Content-Type: application/json' --data "$3"); fi
+            curl -fsS --max-time 60 -X "$1" "$BASE_URL$2" -H "Authorization: Bearer $ADMIN_TOKEN" "${args[@]}"
+          }
+          base=/api/v1/migrations
+          curl -fsS "http://$bridge:$MOCK_PORT/__readyz" >/dev/null
+          echo 'Creating test fixture connection'
+          fixture=$(jq -nc --arg src "http://$bridge:$MOCK_PORT" --arg pass "$(openssl rand -hex 16)" '{name:"approval-check",url:$src,auth_type:"basic_auth",source_type:"artifactory",credentials:{username:"dtf",password:$pass}}')
+          cid=$(aj POST "$base/connections" "$fixture" | jq -er .id)
+          body=$(jq -nc --arg cid "$cid" '{source_connection_id:$cid,job_type:"full",config:{include_repos:["dtf-reuse"],conflict_resolution:"skip",include_users:false,include_groups:false,include_permissions:false}}')
+          transfer() {
+            local id row status
+            id=$(aj POST "$base" "$1" | jq -er .id)
+            aj POST "$base/$id/start" >/dev/null
+            for i in {1..120}; do
+              row=$(aj GET "$base/$id")
+              status=$(jq -r .status <<<"$row")
+              case "$status" in completed|completed_with_errors|failed|cancelled) break;; esac
+              sleep 1
+            done
+            jq -c '{status,completed_items,failed_items,skipped_items}' <<<"$row"
+            test "$status" = "$2"
+            if [[ "$2" == failed ]]; then jq -e '(.error_summary | contains("reuse approval")) and .completed_items == 0' <<<"$row"; fi
+          }
+          echo 'Fresh private destination'
+          transfer "$body" completed
+          echo 'Unapproved rerun'
+          transfer "$body" failed
+          echo 'Assessing the existing destination'
+          approved=$(dtf_approve_migration_rerun aj "$body" dtf-reuse)
+          echo 'Approved rerun'
+          transfer "$approved" completed
+          echo 'Reject stale approval after visibility change'
+          psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "UPDATE repositories SET visibility='public' WHERE key='dtf-reuse'"
+          transfer "$approved" failed
+          test "$(psql "$DATABASE_URL" -Atc "SELECT count(*) FROM artifacts a JOIN repositories r ON r.id=a.repository_id WHERE r.key='dtf-reuse' AND NOT a.is_deleted")" = 1
+          echo 'All four transfer assertions passed'
