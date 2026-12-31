@@ -1,4 +1,4 @@
-name: Validate core combined
+name: Verify core visibility
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -7,6 +7,15 @@ permissions:
   contents: read
 jobs:
   verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: 6631-handlers-2
+            rev: 8f4bae7e3f6f98b972dd8d1d120d0015431259ba
+            shard: handlers-2
+            filter: "test(test_download_artifact_local_streams_body_with_headers) | test(generic_download_serves_docker_manifest_5594_db) | test(the_gate_runs_before_the_presigned_redirect_and_the_revision_read) | test(corrupted_object_is_a_502_on_the_generic_route) | test(test_repositories_download_artifact_local_streams_1608) | test(test_require_visible_) | test(test_download_artifact_local_) | test(out_of_token_scope)"
+    name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -20,7 +29,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
-          ref: 1eadc00b475a70fad0c2c4b996e863e62ca21563
+          ref: ${{ matrix.rev }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
@@ -69,8 +78,8 @@ jobs:
           tail -10 /tmp/migrations.log
       - name: Focused tests
         env:
-          SHARD: services-2
-          TEST_FILTER: 'test(migration_safety::tests::) | test(middleware::rate_limit::tests::registry_) | test(a_get_that_queued_a_download_counter_is_not_replayed) | test(every_concurrent_index_migration)'
+          SHARD: ${{ matrix.shard }}
+          TEST_FILTER: ${{ matrix.filter }}
         run: |
           cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
       - name: Check static result
