@@ -1,4 +1,4 @@
-name: Check Rust formatting on core branches
+name: Verify core final1
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -11,12 +11,40 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - issue: 7640
-            rev: d23cf6f0cb05dc1a07b94043dc9e5f93d5f2a121
-          - issue: 6978
+          - label: 4132-services-1
+            rev: ce6820cebab609902a5a106a28f0a716bc5c57bc
+            shard: services-1
+            filter: "test(4132) | test(mapping_crud_and_resolve_mapping_roundtrip) | test(mapping_binding_round_trips_absent_empty_and_set)"
+          - label: 6631-handlers-2
+            rev: 765534fc67b8e111c54a8843ad0625812433598d
+            shard: handlers-2
+            filter: "test(test_download_artifact_local_streams_body_with_headers) | test(generic_download_serves_docker_manifest_5594_db) | test(the_gate_runs_before_the_presigned_redirect_and_the_revision_read) | test(corrupted_object_is_a_502_on_the_generic_route) | test(test_repositories_download_artifact_local_streams_1608)"
+          - label: 6978-router
             rev: 4284de5919a297b56d8c8075d60424f6a7b78221
+            shard: router
+            filter: "test(6978) | test(test_promote_refuses_a_held_or_rejected_source) | test(test_promote_consumes_approval) | test(test_bulk_promote_consumes_approval)"
+          - label: 7640-handlers-1
+            rev: d23cf6f0cb05dc1a07b94043dc9e5f93d5f2a121
+            shard: handlers-1
+            filter: "test(7640) | test(test_blast_radius_admin_only_router_db)"
+          - label: 5755-services-1
+            rev: 3f28d7f56bdabec6bb97b1d923f49bca64490e02
+            shard: services-1
+            filter: "test(audit_retention::tests::) | test(audit_service::tests::test_audit_action) | test(audit_schema::tests::)"
+          - label: 7639-services-1
+            rev: fd389ad06592fed36739fe7f09e9d85daa337cca
+            shard: services-1
+            filter: "test(download_event_dispatch::tests::) | test(test_record_download_)"
+    name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
-    name: fmt-${{ matrix.issue }}
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '10'
+      SQLX_OFFLINE: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -27,8 +55,53 @@ jobs:
         with:
           toolchain: 1.98.0
           components: rustfmt
-      - run: |
-          cargo fmt --all
-          git diff -U1 --exit-code
-      - if: always()
-        run: python3 scripts/ci/changelog-fragments.py validate
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+        with:
+          tool: cargo-nextest@0.9.152,sqlx-cli@0.9.1
+      - name: Install protoc
+        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "added a 12 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
+          fi
+          swapon --show
+          free -m
+
+      - name: Check formatting and repository rules
+        id: static
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo fmt --all -- --check || rc=1
+          python3 scripts/ci/test-shards.py check || rc=1
+          python3 scripts/ci/layering.py check || rc=1
+          python3 scripts/ci/check-fail-open.py check || rc=1
+          python3 scripts/ci/changelog-fragments.py validate || rc=1
+          bash scripts/ci/check-duplicate-migrations.sh || rc=1
+          exit "$rc"
+      - name: Start disposable PostgreSQL 18
+        run: |
+          set -euo pipefail
+          pw="$(openssl rand -hex 20)"
+          echo "::add-mask::$pw"
+          docker run -d --name db -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=artifact_registry ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
+          export DATABASE_URL="postgresql://postgres:$pw@localhost:5432/artifact_registry"
+          echo "DATABASE_URL=$DATABASE_URL" >> "$GITHUB_ENV"
+          for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
+          sqlx migrate run --source backend/migrations > /tmp/migrations.log
+          tail -10 /tmp/migrations.log
+      - name: Focused tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_FILTER: ${{ matrix.filter }}
+        run: |
+          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
+      - name: Check static result
+        if: steps.static.outcome == 'failure'
+        run: exit 1
