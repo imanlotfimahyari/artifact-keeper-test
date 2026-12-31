@@ -61,6 +61,7 @@ jobs:
           tracing = "0.1"
           tracing-subscriber = "0.3"
           metrics = "0.24"
+          metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
           EOF
           cat > build.rs <<'EOF'
           fn main() {
