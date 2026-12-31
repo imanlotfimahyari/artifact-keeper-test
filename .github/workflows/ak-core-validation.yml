@@ -1,4 +1,4 @@
-name: Verify core stress
+name: Measure OCI checkouts
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -7,23 +7,6 @@ permissions:
   contents: read
 jobs:
   verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: 6978-router
-            rev: 38dacc0bd4a2a0c91be59fef717ffa345071f3dc
-            shard: router
-            filter: "test(6978) | test(test_promote_refuses_a_held_or_rejected_source) | test(test_promote_consumes_approval) | test(test_bulk_promote_consumes_approval)"
-          - label: 6978-handlers-3
-            rev: 38dacc0bd4a2a0c91be59fef717ffa345071f3dc
-            shard: handlers-3
-            filter: "test(a_platform_manifest_of_a_held_index_is_not_promoted) | test(test_get_blob_blocked_for_vulnerable_image_but_not_clean_one)"
-          - label: 6978-services-1
-            rev: 38dacc0bd4a2a0c91be59fef717ffa345071f3dc
-            shard: services-1
-            filter: "test(registers_promoted_oci_tag_sizes_without_cataloging_digest_aliases) | test(test_quota_admission_concurrent_joint_excess_admits_exactly_one)"
-    name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -37,7 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
-          ref: ${{ matrix.rev }}
+          ref: 5687a58d6f653cd2781bb358f397ab4e4a0dfaa9
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
@@ -84,12 +67,36 @@ jobs:
           for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
           sqlx migrate run --source backend/migrations > /tmp/migrations.log
           tail -10 /tmp/migrations.log
-      - name: Focused tests
-        env:
-          SHARD: ${{ matrix.shard }}
-          TEST_FILTER: ${{ matrix.filter }}
+      - name: Measure hosted blob GET
         run: |
-          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
-      - name: Check static result
-        if: steps.static.outcome == 'failure'
-        run: exit 1
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("backend/src/api/handlers/oci_v2.rs")
+          s=p.read_text()
+          i=s.index('    async fn get_blob_streams_from_backend_with_size_bytes_content_length()')
+          a=s.index('        let app = fx.router_anon(router(None));',i)
+          b=s.index('        let req =',a)
+          c=s.index('        let status = resp.status();',b)
+          s=s[:a]+r'''        use std::sync::atomic::{AtomicUsize, Ordering};
+                  let count = std::sync::Arc::new(AtomicUsize::new(0));
+                  let observed = count.clone();
+                  let db = sqlx::postgres::PgPoolOptions::new()
+                      .min_connections(1)
+                      .max_connections(1)
+                      .before_acquire(move |_, _| {
+                          observed.fetch_add(1, Ordering::SeqCst);
+                          Box::pin(async { Ok(true) })
+                      })
+                      .connect_with(fx.pool.connect_options().as_ref().clone())
+                      .await
+                      .unwrap();
+                  let state = tdh::build_state(db.clone(), fx.storage_dir.to_str().unwrap());
+                  let app = tdh::router_anon(router(None), state);
+                  drop(db.acquire().await.unwrap());
+                  count.store(0, Ordering::SeqCst);
+          '''+s[b:c]+'        println!("OCI_CHECKOUTS={}",count.load(Ordering::SeqCst));\n'+s[c:]
+          p.write_text(s)
+          PY
+          cargo nextest run --locked -p artifact-keeper-backend --lib --features test-shard-handlers-3 -E 'test(get_blob_streams_from_backend_with_size_bytes_content_length) | test(test_get_blob_blocked_for_vulnerable_image_but_not_clean_one) | test(test_shared_blob_) | test(test_hosted_blob_reblock_) | test(report_mode_serves_an_unheld_blob)' --success-output immediate --no-tests=fail 2>&1 | tee /tmp/oci
+          grep 'OCI_CHECKOUTS=' /tmp/oci
