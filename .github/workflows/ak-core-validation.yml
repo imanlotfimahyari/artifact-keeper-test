@@ -1,4 +1,4 @@
-name: Run deploy against isolated backend
+name: Check Rust formatting on core branches
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -11,104 +11,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: baseline
-            rev: 67fe67d62986f5a2dfbf58f9b1ad272c2206bd43
-            harness: 4802a79851f1618a12d1b8c190ad96638950117a
-          - label: promotion
-            rev: 133db9b446b1abcf7575a204162c56bba9b1b61b
-            harness: 4802a79851f1618a12d1b8c190ad96638950117a
-    name: ${{ matrix.label }}
+          - issue: 7639
+            rev: 3808dc1c9c24f38f8e663239bac337b2cb348577
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_BUILD_JOBS: '4'
-      CARGO_INCREMENTAL: '0'
-      CARGO_NET_RETRY: '10'
-      SQLX_OFFLINE: 'true'
+    name: fmt-${{ matrix.issue }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
           ref: ${{ matrix.rev }}
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: imanlotfimahyari/artifact-keeper-test
-          ref: ${{ matrix.harness }}
-          path: harness
-          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.98.0
           components: rustfmt
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
-        with:
-          tool: cargo-nextest@0.9.152,sqlx-cli@0.9.1
-      - name: Install protoc
-        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
-      - name: Add swap
-        run: |
-          if sudo fallocate -l 12G /ak-ci-swapfile \
-             && sudo chmod 600 /ak-ci-swapfile \
-             && sudo mkswap /ak-ci-swapfile >/dev/null \
-             && sudo swapon /ak-ci-swapfile; then
-            echo "added a 12 GiB swapfile"
-          else
-            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
-          fi
-          swapon --show
-          free -m
-
-      - name: Build backend
-        run: cargo build --locked -p artifact-keeper-backend --bin artifact-keeper
-      - name: Start disposable PostgreSQL 18
-        run: |
-          set -euo pipefail
-          pw="$(openssl rand -hex 20)"
-          echo "::add-mask::$pw"
-          docker run -d --name db -p 127.0.0.1:5432:5432 -e POSTGRES_USER=registry -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=artifact_registry ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
-          export DATABASE_URL="postgresql://registry:$pw@localhost:5432/artifact_registry"
-          echo "DATABASE_URL=$DATABASE_URL" >> "$GITHUB_ENV"
-          for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
-          sqlx migrate run --source backend/migrations > /tmp/migrations.log
-          tail -10 /tmp/migrations.log
-      - name: Exercise disposable filesystem deployment
-        env:
-          CHECK: ${{ matrix.label }}
-        run: |
-          set -euo pipefail
-          export BIND_ADDRESS=127.0.0.1:8080 BASE_URL=http://127.0.0.1:8080 DB_CONTAINER=db
-          export ADMIN_PASS="Aa1!$(openssl rand -hex 18)" JWT_SECRET="$(openssl rand -hex 48)"
-          echo "::add-mask::$ADMIN_PASS"
-          echo "::add-mask::$JWT_SECRET"
-          export ADMIN_PASSWORD="$ADMIN_PASS" ADMIN_USER=admin
-          export STORAGE_BACKEND=filesystem STORAGE_PATH="$RUNNER_TEMP/objects"
-          export COMMON_SH="$PWD/harness/tests/lib/common.sh" RELEASE_GATE=1
-          export JUNIT_OUTPUT_DIR="$RUNNER_TEMP/results"
-          mkdir -p "$STORAGE_PATH" "$JUNIT_OUTPUT_DIR"
-          tiers="$PWD/harness/deploy-test/harness/tiers"
-          start() {
-            target/debug/artifact-keeper > /tmp/ak.log 2>&1 &
-            pid=$!
-            for i in {1..100}; do
-              if curl -sf "$BASE_URL/health" >/dev/null; then return; fi
-              kill -0 "$pid" || break
-              sleep 1
-            done
-            grep -Ei 'error|panicked' /tmp/ak.log | grep -Eiv 'secret|token|key|password|://' | tail -4 || true
-            exit 1
-          }
-          stop() { kill "$pid" || true; wait "$pid" || true; }
-          export RATE_LIMIT_ENABLED=false
-          start
-          rc=0
-          bash "$tiers/promotion-quota/oracle.sh" 2>&1 | tee /tmp/oracle.log || rc=$?
-          stop
-          if [[ "$CHECK" == baseline ]]; then
-            test "$rc" -ne 0
-            grep -E 'over-quota promotion returned HTTP 20[01] with 1 destination rows' /tmp/oracle.log
-          else
-            exit "$rc"
-          fi
+      - run: |
+          cargo fmt --all
+          git diff -U1 --exit-code
+      - if: always()
+        run: python3 scripts/ci/changelog-fragments.py validate
