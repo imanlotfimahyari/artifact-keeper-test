@@ -1,4 +1,4 @@
-name: Check Rust formatting on core branches
+name: Validate core 6631
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -7,18 +7,26 @@ permissions:
   contents: read
 jobs:
   verify:
+    name: ${{ matrix.label }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - issue: combined
-            rev: 8030b6d7fdd2550ec0c3a8569782d4799f1c50f4
-          - issue: 6631
+          - label: release-1.12.4
+            rev: 1d60f15812ea16f73e53b13ac80daa30aa624ca8
+          - label: current-main
+            rev: a86abaf7d1fa2c235d5fcfc1929154d6119e082c
+          - label: candidate
             rev: 8f4bae7e3f6f98b972dd8d1d120d0015431259ba
-          - issue: 4132
-            rev: 9c00c92af093edf8f368b1c434533f1af23d9ab8
     runs-on: ubuntu-24.04
-    name: fmt-${{ matrix.issue }}
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '10'
+      SQLX_OFFLINE: 'true'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -29,8 +37,80 @@ jobs:
         with:
           toolchain: 1.98.0
           components: rustfmt
-      - run: |
-          cargo fmt --all
-          git diff -U1 --exit-code
-      - if: always()
-        run: python3 scripts/ci/changelog-fragments.py validate
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+        with:
+          tool: cargo-nextest@0.9.152,sqlx-cli@0.9.1
+      - name: Install protoc
+        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "added a 12 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
+          fi
+          swapon --show
+          free -m
+
+      - name: Start disposable PostgreSQL 18
+        run: |
+          set -euo pipefail
+          pw="$(openssl rand -hex 20)"
+          echo "::add-mask::$pw"
+          docker run -d --name db -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=artifact_registry ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
+          export DATABASE_URL="postgresql://postgres:$pw@localhost:5432/artifact_registry"
+          echo "DATABASE_URL=$DATABASE_URL" >> "$GITHUB_ENV"
+          for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
+          sqlx migrate run --source backend/migrations > /tmp/migrations.log
+          tail -10 /tmp/migrations.log
+      - name: Measure saturated generic GET
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("backend/src/api/handlers/repositories.rs")
+          s=p.read_text()
+          i=s.index('    async fn test_download_artifact_local_streams_body_with_headers()')
+          a=s.index('        .await;',s.index('tdh::seed_artifact(',i))+len('        .await;')
+          b=s.index('\n    }',a)+6
+          s=s[:a]+'\n'+r'''        let db = sqlx::postgres::PgPoolOptions::new()
+                      .min_connections(2).max_connections(2)
+                      .connect_with(fx.pool.connect_options().as_ref().clone()).await.unwrap();
+                  let state = tdh::build_state(db.clone(), fx.storage_dir.to_str().unwrap());
+                  let router = tdh::router_with_auth(download_router(), state, tdh::make_auth(fx.user_id, &fx.username));
+                  use tower::ServiceExt;
+                  let mut jobs = vec![];
+                  for _ in 0..4 {
+                      let pool = db.clone();
+                      jobs.push(tokio::spawn(async move {
+                          loop {
+                              sqlx::query("SELECT pg_sleep(0.005)").execute(&pool).await.unwrap();
+                          }
+                      }));
+                  }
+                  let mut samples = Vec::new();
+                  for n in 0..65 {
+                      let req = tdh::get(format!("/{}/download/foo/bar.bin", fx.repo_key));
+                      let started = std::time::Instant::now();
+                      let response = router.clone().oneshot(req).await.unwrap();
+                      assert_eq!(response.status(), axum::http::StatusCode::OK);
+                      let hdr = started.elapsed().as_micros();
+                      let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+                      assert_eq!(&bytes[..],body_bytes);
+                      if n >= 5 { samples.push((hdr,started.elapsed().as_micros())); }
+                  }
+                  for job in jobs {job.abort();}
+                  samples.sort_unstable();
+                  let h95=samples[56].0;
+                  samples.sort_unstable_by_key(|x|x.1);
+                  println!("SATURATED count=60 headers_p95_us={h95} body_p95_us={}", samples[56].1);
+                  fx.teardown().await;
+              }
+          '''+s[b:]
+          p.write_text(s)
+          PY
+          cargo nextest run --locked -p artifact-keeper-backend --lib --features test-shard-handlers-2 -E 'test(test_download_artifact_local_streams_body_with_headers)' --success-output immediate --no-tests=fail 2>&1 | tee /tmp/generic
+          grep 'SATURATED count=60' /tmp/generic
