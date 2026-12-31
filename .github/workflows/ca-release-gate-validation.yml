@@ -1,4 +1,4 @@
-name: Check opt-in CA diagnostics da6f9b0c
+name: Test strict-mode guard with synthetic health responses
 
 on:
   push:
@@ -9,75 +9,84 @@ permissions:
   contents: read
 
 jobs:
-  focused:
-    name: ${{ matrix.label }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Detailed health
-            ref: da6f9b0c116242e15ec53d5e2b97db7c29a60fa9
-            shard: handlers-1
-            filter: 'test(test_gate_detailed_health_fields_) | test(test_health_response_)'
-          - label: CA snapshot
-            ref: da6f9b0c116242e15ec53d5e2b97db7c29a60fa9
-            shard: services-1
-            filter: 'test(http_client_reload::tests::)'
+  guard-contract:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 5
     env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_BUILD_JOBS: '4'
-      CARGO_INCREMENTAL: '0'
-      CARGO_NET_RETRY: '10'
-      SQLX_OFFLINE: 'true'
+      TESTS_SHA: 36455b942dd05f3249c76b091f1a6219c719f8a0
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check out test PR 916
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: imanlotfimahyari/artifact-keeper
-          ref: ${{ matrix.ref }}
+          repository: imanlotfimahyari/artifact-keeper-test
+          ref: 36455b942dd05f3249c76b091f1a6219c719f8a0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
-        with:
-          toolchain: 1.98.0
-          components: rustfmt
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
-        with:
-          tool: cargo-nextest@0.9.152
-      - name: Install protoc
-        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
-      - name: Add swap
-        run: |
-          if sudo fallocate -l 12G /ak-ci-swapfile \
-             && sudo chmod 600 /ak-ci-swapfile \
-             && sudo mkswap /ak-ci-swapfile >/dev/null \
-             && sudo swapon /ak-ci-swapfile; then
-            echo "added a 12 GiB swapfile"
-          else
-            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
-          fi
-          swapon --show
-          free -m
 
-      - name: Formatting and static checks
-        id: static
-        continue-on-error: true
-        if: matrix.shard == 'services-1'
+      - name: Validate manifest, strict health checks and JUnit results with stubbed responses
         run: |
           set -euo pipefail
-          cargo fmt --all -- --check
-          python3 scripts/ci/test-shards.py check
-          python3 scripts/ci/layering.py check
-          python3 scripts/ci/check-fail-open.py check
-      - name: Run focused tests
-        env:
-          SHARD: ${{ matrix.shard }}
-          TEST_FILTER: ${{ matrix.filter }}
-        run: |
-          set -euo pipefail
-          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 8 --no-fail-fast --no-tests=fail --profile ci
-
-      - name: Require static checks
-        if: steps.static.outcome == 'failure'
-        run: exit 1
+          test "$(git rev-parse HEAD)" = "$TESTS_SHA"
+          bash -n deploy-test/harness/tiers/custom-ca-rotation/manifest
+          bash -n deploy-test/harness/tiers/custom-ca-rotation/oracle.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          import subprocess as sp,json,os
+          tier=Path('deploy-test/harness/tiers/custom-ca-rotation/')
+          s=(tier/'oracle.sh').read_text()
+          guard=s[s.index('require_strict_fips()'):s.index('begin_suite "')]
+          script="""set -uo pipefail
+          begin_test() { :; }
+          pass() { echo ok; }
+          infra_fail() { echo fail; }
+          end_suite() { exit 4; }
+          curl() { printf '%s' "$BODY"; return "$CURL_CODE"; }
+          BASE_URL=unused
+          """+guard+'require_strict_fips "before CA rotation"'
+          good=dict(mode="strict", fips_build=True, fips_module_active=True, violations=[])
+          cases=[(dict(crypto=good),0,True),({},0,False),(dict(crypto=good),1,False),("bad",0,False),("",0,False)]
+          for k,v in dict(mode="warn",fips_build=False,fips_module_active=False,violations=[{}]).items():
+           cases.append((dict(crypto={**good,k:v}),0,False))
+           cases.append((dict(crypto={a:b for a,b in good.items() if a!=k}),0,False))
+          cases.append((json.dumps(dict(crypto=good))*2,0,False))
+          for body,code,ok in cases:
+           b=body if isinstance(body,str) else json.dumps(body)
+           r=sp.run(['bash','-c',script],env=dict(os.environ,AK_FIPS_MODE='strict',BODY=b,CURL_CODE=str(code)),capture_output=True,text=True)
+           assert (r.returncode,r.stdout.strip())==((0,'ok') if ok else (4,'fail')),(body,r)
+          print(len(cases),'strict health guard cases passed')
+          for mode,old,rc in [('off','',0),('strict','',0),('bad','',4),('off','strict',4)]:
+           r=sp.run(['bash','-c','set -uo pipefail; source deploy-test/harness/tiers/custom-ca-rotation/manifest; if [ "$AK_FIPS_MODE" = strict ]; then test "$(echo "$DTF_CA_TEST_KEY"|base64 -d|wc -c)" = 32 && [[ "$PROFILES" == *-strict ]]; else [[ "$PROFILES" != *-strict ]]; fi'],env=dict(os.environ,AK_FIPS_MODE=mode,FIPS_MODE=old),capture_output=True)
+           assert r.returncode==rc
+          print('4 mode checks passed')
+          from pathlib import Path
+          import tempfile, os, subprocess as sp, xml.etree.ElementTree as ET
+          tier=Path('deploy-test/harness/tiers/custom-ca-rotation/')
+          for mode,rc,checks in [('off',0,6),('positive',0,8),('before',11,1),('after',11,8),('restart',1,8)]:
+           with tempfile.TemporaryDirectory() as d:
+            p=Path(d)
+            for fn,blob in [('docker','''#!/usr/bin/env bash
+          if [ "$MODE" = restart ] && [ -f "$HERE/running" ]; then echo changed; else echo reused; fi
+          touch "$HERE/running"
+          '''),('curl','''#!/usr/bin/env bash
+          set -eu
+          case "${!#}" in
+           */leaf/b) if [ -e "$HERE/added" ]; then touch "$HERE/end"; echo healthy > "$HERE/state"; else echo unavailable > "$HERE/state"; fi;;
+           */bundle/ab) touch "$HERE/added"; echo healthy > "$HERE/state";;
+           */leaf/a) echo healthy > "$HERE/state";;
+           */bundle/b) echo unavailable > "$HERE/state";;
+           */healthz)
+           state=$(cat "$HERE/state" 2>/dev/null || echo healthy)
+           good=true
+           if [ "$MODE" = before ] || { [ "$MODE" = after ] && [ -f "$HERE/end" ]; }; then good=false; fi
+           printf '{"checks":{"security_scanner":{"status":"%s"}},"crypto":{"mode":"strict","fips_module_active":%s,"fips_build":true,"violations":[]}}' "$state" "$good";;
+           *) exit 20;;
+          esac
+          ''')]:
+             (p/fn).write_text(blob)
+             (p/fn).chmod(0o700)
+            env=dict(os.environ,PATH=d+':'+os.environ['PATH'],COMMON_SH=str(Path('tests/lib/common.sh').resolve()),BASE_URL='mock',TRIVY_PORT='1',DTF_SLOT='test',AK_FIPS_MODE='strict' if mode!='off' else 'off',MODE=mode,HERE=d,JUNIT_OUTPUT_DIR=d)
+            r=sp.run(['bash',str(tier/'oracle.sh')],env=env,capture_output=True,timeout=12,text=True)
+            xml=p/'custom-ca-rotation.xml'
+            print("Synthetic health scenario",mode, "exit",r.returncode, "checks", len(list(ET.parse(xml).iter('testcase'))) if xml.exists() else 'no xml')
+            assert r.returncode==rc and xml.exists()
+            assert len(list(ET.parse(xml).iter('testcase')))==checks
+          PY
