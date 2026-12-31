@@ -1,4 +1,4 @@
-name: Run deploy against isolated backend
+name: Verify core advfinal
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -11,12 +11,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: active
-            rev: 8b7e5033d8540a099ab45d5c9da178ae312e0ab9
-            harness: 0803c1baa87ac62a1f16795e66bcb7cfab7d98a2
-          - label: legacy
-            rev: 67fe67d62986f5a2dfbf58f9b1ad272c2206bd43
-            harness: 0803c1baa87ac62a1f16795e66bcb7cfab7d98a2
+          - label: 7640-handlers-1
+            rev: 9da85a026762f481075cf95240ffbdf81d9920e8
+            shard: handlers-1
+            filter: "test(7640) | test(findings_refuse_anonymous_) | test(test_blast_radius_admin_only_router_db)"
     name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -32,12 +30,6 @@ jobs:
         with:
           repository: imanlotfimahyari/artifact-keeper
           ref: ${{ matrix.rev }}
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          repository: imanlotfimahyari/artifact-keeper-test
-          ref: ${{ matrix.harness }}
-          path: harness
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
@@ -61,50 +53,36 @@ jobs:
           swapon --show
           free -m
 
-      - name: Build backend
-        run: cargo build --locked -p artifact-keeper-backend --bin artifact-keeper
+      - name: Check formatting and repository rules
+        id: static
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo fmt --all || rc=1
+          git diff -U1 --exit-code || rc=1
+          python3 scripts/ci/test-shards.py check || rc=1
+          python3 scripts/ci/layering.py check || rc=1
+          python3 scripts/ci/check-fail-open.py check || rc=1
+          python3 scripts/ci/changelog-fragments.py validate || rc=1
+          bash scripts/ci/check-duplicate-migrations.sh || rc=1
+          exit "$rc"
       - name: Start disposable PostgreSQL 18
         run: |
           set -euo pipefail
           pw="$(openssl rand -hex 20)"
           echo "::add-mask::$pw"
-          docker run -d --name db -p 127.0.0.1:5432:5432 -e POSTGRES_USER=registry -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=artifact_registry ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
-          export DATABASE_URL="postgresql://registry:$pw@localhost:5432/artifact_registry"
+          docker run -d --name db -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=artifact_registry ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
+          export DATABASE_URL="postgresql://postgres:$pw@localhost:5432/artifact_registry"
           echo "DATABASE_URL=$DATABASE_URL" >> "$GITHUB_ENV"
           for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
           sqlx migrate run --source backend/migrations > /tmp/migrations.log
           tail -10 /tmp/migrations.log
-      - name: Exercise disposable filesystem deployment
+      - name: Focused tests
         env:
-          CHECK: ${{ matrix.label }}
+          SHARD: ${{ matrix.shard }}
+          TEST_FILTER: ${{ matrix.filter }}
         run: |
-          set -euo pipefail
-          export BIND_ADDRESS=127.0.0.1:8080 BASE_URL=http://127.0.0.1:8080 DB_CONTAINER=db
-          export ADMIN_PASS="Aa1!$(openssl rand -hex 18)" JWT_SECRET="$(openssl rand -hex 48)"
-          echo "::add-mask::$ADMIN_PASS"
-          echo "::add-mask::$JWT_SECRET"
-          export ADMIN_PASSWORD="$ADMIN_PASS" ADMIN_USER=admin
-          export STORAGE_BACKEND=filesystem STORAGE_PATH="$RUNNER_TEMP/objects"
-          export COMMON_SH="$PWD/harness/tests/lib/common.sh" RELEASE_GATE=1
-          export JUNIT_OUTPUT_DIR="$RUNNER_TEMP/results"
-          mkdir -p "$STORAGE_PATH" "$JUNIT_OUTPUT_DIR"
-          tiers="$PWD/harness/deploy-test/harness/tiers"
-          start() {
-            target/debug/artifact-keeper > /tmp/ak.log 2>&1 &
-            pid=$!
-            for i in {1..100}; do
-              if curl -sf "$BASE_URL/health" >/dev/null; then return; fi
-              kill -0 "$pid" || break
-              sleep 1
-            done
-            grep -Ei 'error|panicked' /tmp/ak.log | grep -Eiv 'secret|token|key|password|://' | tail -4 || true
-            exit 1
-          }
-          stop() { kill "$pid" || true; wait "$pid" || true; }
-          export RATE_LIMIT_ENABLED=false
-          if [[ "$CHECK" == active ]]; then
-            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c 'SELECT ak_set_proxy_usage_deltas(true)'
-          fi
-          start
-          bash "$tiers/ledger-triggers-authoritative/oracle.sh"
-          stop
+          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
+      - name: Check static result
+        if: steps.static.outcome == 'failure'
+        run: exit 1
