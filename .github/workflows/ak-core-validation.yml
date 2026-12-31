@@ -1,4 +1,4 @@
-name: Verify core final-compatibility
+name: Verify core migration-approval
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -11,14 +11,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: solo-handlers-2
-            rev: 0348a85e6c1074c481cf4809b38a7e9cade70b07
-            shard: handlers-2
-            filter: "test(test_put_and_serve_local_artifact_roundtrip) | test(stored_rows_of_a_scanning_remote_are_gated_4514) | test(record_redirect_download_) | test(test_hosted_download_etag_) | test(test_virtual_repo_hosted_member_download_is_recorded) | test(test_download_artifact_local)"
-          - label: combined-handlers-2
-            rev: 0348a85e6c1074c481cf4809b38a7e9cade70b07
-            shard: handlers-2
-            filter: "test(test_put_and_serve_local_artifact_roundtrip) | test(stored_rows_of_a_scanning_remote_are_gated_4514) | test(record_redirect_download_) | test(test_hosted_download_etag_) | test(test_virtual_repo_hosted_member_download_is_recorded) | test(test_download_artifact_local) | test(test_download_artifact_local_streams_body_with_headers) | test(generic_download_serves_docker_manifest_5594_db) | test(the_gate_runs_before_the_presigned_redirect_and_the_revision_read) | test(corrupted_object_is_a_502_on_the_generic_route) | test(test_repositories_download_artifact_local_streams_1608) | test(test_require_visible_) | test(test_download_artifact_local_) | test(out_of_token_scope) | test(generic_download_gates_proxy_cache_rows) | test(download_artifact_refuses_before_any_proxied_serve)"
+          - label: 7615-handlers-3
+            rev: f607877ede3ba962e8c3bce826923156882dddcc
+            shard: handlers-3
+            filter: "test(7615) | test(migration::tests::test_repository_assessment) | test(migration::tests::test_assessment_result_empty)"
+          - label: 7615-services-1
+            rev: f607877ede3ba962e8c3bce826923156882dddcc
+            shard: services-1
+            filter: "test(7615) | test(test_create_repository_) | test(migration_worker::tests::test_repo_mappings) | test(migration_service::tests::test_report_follows_repo_mappings_)"
     name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -36,7 +36,7 @@ jobs:
           ref: ${{ matrix.rev }}
           persist-credentials: false
           fetch-depth: 0
-      - name: Apply to main and check compatibility with PR 7730
+      - name: Apply to main
         env:
           LABEL: ${{ matrix.label }}
         run: |
@@ -45,11 +45,6 @@ jobs:
           git config user.email "ci@example.invalid"
           git fetch --no-tags https://github.com/artifact-keeper/artifact-keeper.git 8251142b1dd4def6b441680b6b8402e362b431e3
           git merge --no-edit --no-ff 8251142b1dd4def6b441680b6b8402e362b431e3
-          if [[ "$LABEL" == combined-* ]]; then
-            git fetch --no-tags origin 471490271c105e9d914ab50133b05f86ce5b859e
-            git merge --no-edit --no-ff 471490271c105e9d914ab50133b05f86ce5b859e
-          fi
-          git diff --check 8251142b1dd4def6b441680b6b8402e362b431e3 HEAD
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: 1.98.0
