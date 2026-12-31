@@ -1,4 +1,4 @@
-name: Test strict-mode guard with synthetic health responses
+name: Validate CA rotation on backend 22ffe5db
 
 on:
   push:
@@ -9,84 +9,292 @@ permissions:
   contents: read
 
 jobs:
-  guard-contract:
+  custom-ca-rotation:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 100
     env:
+      BACKEND_SHA: 22ffe5dbc489fb169cc771f8b976c80a8de44b85
       TESTS_SHA: 36455b942dd05f3249c76b091f1a6219c719f8a0
     steps:
+      - name: Check out backend PR 5194
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: 22ffe5dbc489fb169cc771f8b976c80a8de44b85
+          persist-credentials: false
+
+      - name: Verify the backend revision
+        run: test "$(git rev-parse HEAD)" = "$BACKEND_SHA"
+
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "added a 12 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
+          fi
+          swapon --show
+          free -m
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver-opts: |
+            memory=12g
+            memory-swap=27g
+
+      - name: Build backend image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ./docker/Dockerfile.backend
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: artifact-keeper-backend:pr-test
+
+          build-args: |
+            CARGO_BUILD_JOBS=4
+            CARGO_PROFILE=ci
+            GIT_SHA=22ffe5dbc489fb169cc771f8b976c80a8de44b85
+
+
       - name: Check out test PR 916
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper-test
           ref: 36455b942dd05f3249c76b091f1a6219c719f8a0
+          path: ca-tests
           persist-credentials: false
 
-      - name: Validate manifest, strict health checks and JUnit results with stubbed responses
+      - name: Run the mounted CA rotation release-gate tier
+        working-directory: ca-tests
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$TESTS_SHA"
-          bash -n deploy-test/harness/tiers/custom-ca-rotation/manifest
-          bash -n deploy-test/harness/tiers/custom-ca-rotation/oracle.sh
+          docker image inspect artifact-keeper-backend:pr-test --format 'Backend image ID {{.Id}}'
+          bash deploy-test/harness/run.sh custom-ca-rotation --backend-image artifact-keeper-backend:pr-test
           python3 - <<'PY'
           from pathlib import Path
-          import subprocess as sp,json,os
-          tier=Path('deploy-test/harness/tiers/custom-ca-rotation/')
-          s=(tier/'oracle.sh').read_text()
-          guard=s[s.index('require_strict_fips()'):s.index('begin_suite "')]
-          script="""set -uo pipefail
-          begin_test() { :; }
-          pass() { echo ok; }
-          infra_fail() { echo fail; }
-          end_suite() { exit 4; }
-          curl() { printf '%s' "$BODY"; return "$CURL_CODE"; }
-          BASE_URL=unused
-          """+guard+'require_strict_fips "before CA rotation"'
-          good=dict(mode="strict", fips_build=True, fips_module_active=True, violations=[])
-          cases=[(dict(crypto=good),0,True),({},0,False),(dict(crypto=good),1,False),("bad",0,False),("",0,False)]
-          for k,v in dict(mode="warn",fips_build=False,fips_module_active=False,violations=[{}]).items():
-           cases.append((dict(crypto={**good,k:v}),0,False))
-           cases.append((dict(crypto={a:b for a,b in good.items() if a!=k}),0,False))
-          cases.append((json.dumps(dict(crypto=good))*2,0,False))
-          for body,code,ok in cases:
-           b=body if isinstance(body,str) else json.dumps(body)
-           r=sp.run(['bash','-c',script],env=dict(os.environ,AK_FIPS_MODE='strict',BODY=b,CURL_CODE=str(code)),capture_output=True,text=True)
-           assert (r.returncode,r.stdout.strip())==((0,'ok') if ok else (4,'fail')),(body,r)
-          print(len(cases),'strict health guard cases passed')
-          for mode,old,rc in [('off','',0),('strict','',0),('bad','',4),('off','strict',4)]:
-           r=sp.run(['bash','-c','set -uo pipefail; source deploy-test/harness/tiers/custom-ca-rotation/manifest; if [ "$AK_FIPS_MODE" = strict ]; then test "$(echo "$DTF_CA_TEST_KEY"|base64 -d|wc -c)" = 32 && [[ "$PROFILES" == *-strict ]]; else [[ "$PROFILES" != *-strict ]]; fi'],env=dict(os.environ,AK_FIPS_MODE=mode,FIPS_MODE=old),capture_output=True)
-           assert r.returncode==rc
-          print('4 mode checks passed')
-          from pathlib import Path
-          import tempfile, os, subprocess as sp, xml.etree.ElementTree as ET
-          tier=Path('deploy-test/harness/tiers/custom-ca-rotation/')
-          for mode,rc,checks in [('off',0,6),('positive',0,8),('before',11,1),('after',11,8),('restart',1,8)]:
-           with tempfile.TemporaryDirectory() as d:
-            p=Path(d)
-            for fn,blob in [('docker','''#!/usr/bin/env bash
-          if [ "$MODE" = restart ] && [ -f "$HERE/running" ]; then echo changed; else echo reused; fi
-          touch "$HERE/running"
-          '''),('curl','''#!/usr/bin/env bash
-          set -eu
-          case "${!#}" in
-           */leaf/b) if [ -e "$HERE/added" ]; then touch "$HERE/end"; echo healthy > "$HERE/state"; else echo unavailable > "$HERE/state"; fi;;
-           */bundle/ab) touch "$HERE/added"; echo healthy > "$HERE/state";;
-           */leaf/a) echo healthy > "$HERE/state";;
-           */bundle/b) echo unavailable > "$HERE/state";;
-           */healthz)
-           state=$(cat "$HERE/state" 2>/dev/null || echo healthy)
-           good=true
-           if [ "$MODE" = before ] || { [ "$MODE" = after ] && [ -f "$HERE/end" ]; }; then good=false; fi
-           printf '{"checks":{"security_scanner":{"status":"%s"}},"crypto":{"mode":"strict","fips_module_active":%s,"fips_build":true,"violations":[]}}' "$state" "$good";;
-           *) exit 20;;
-          esac
-          ''')]:
-             (p/fn).write_text(blob)
-             (p/fn).chmod(0o700)
-            env=dict(os.environ,PATH=d+':'+os.environ['PATH'],COMMON_SH=str(Path('tests/lib/common.sh').resolve()),BASE_URL='mock',TRIVY_PORT='1',DTF_SLOT='test',AK_FIPS_MODE='strict' if mode!='off' else 'off',MODE=mode,HERE=d,JUNIT_OUTPUT_DIR=d)
-            r=sp.run(['bash',str(tier/'oracle.sh')],env=env,capture_output=True,timeout=12,text=True)
-            xml=p/'custom-ca-rotation.xml'
-            print("Synthetic health scenario",mode, "exit",r.returncode, "checks", len(list(ET.parse(xml).iter('testcase'))) if xml.exists() else 'no xml')
-            assert r.returncode==rc and xml.exists()
-            assert len(list(ET.parse(xml).iter('testcase')))==checks
+          from xml.etree import ElementTree
+
+          files = Path('deploy-test/results/custom-ca-rotation').rglob('*.xml')
+          cases = [case for file in files for case in ElementTree.parse(file).iter('testcase')]
+          assert len(cases) == 6, f'Expected six assertions, found {len(cases)}'
+          assert all(len(case) == 0 or not any(child.tag in ('failure', 'error', 'skipped') for child in case) for case in cases)
+          print('PASS: all six CA rotation assertions')
           PY
+
+          mv deploy-test/results/custom-ca-rotation deploy-test/results/default-ca-rotation
+
+      - name: Verify that the default build cannot pass as strict
+        working-directory: ca-tests
+        run: |
+          set -euo pipefail
+          rc=0
+          AK_FIPS_MODE=strict bash deploy-test/harness/run.sh custom-ca-rotation --backend-image artifact-keeper-backend:pr-test 2>&1 | tee "$RUNNER_TEMP/strict-guard.log" || rc=$?
+          test "$rc" -eq 11
+          grep -F 'Strict FIPS requested but backend did not confirm' "$RUNNER_TEMP/strict-guard.log"
+          echo "Negative control passed: this build cannot attest strict FIPS. Positive strict validation remains pending."
+
+      - name: Upload the tier result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: junit-custom-ca-rotation
+          path: |
+            ca-tests/deploy-test/results/default-ca-rotation/
+            ca-tests/deploy-test/results/custom-ca-rotation/
+          if-no-files-found: ignore
+
+
+  providers:
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [aws-lc-rs, ring, fips]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BACKEND_SHA: 22ffe5dbc489fb169cc771f8b976c80a8de44b85
+      AK_TLS_PROVIDER: ${{ matrix.provider }}
+    steps:
+      - name: Check out backend PR 5194
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: 22ffe5dbc489fb169cc771f8b976c80a8de44b85
+          persist-credentials: false
+
+      - name: Verify the backend revision
+        run: test "$(git rev-parse HEAD)" = "$BACKEND_SHA"
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.0
+      - name: Isolate the unchanged reload and digest modules
+        run: |
+          set -euo pipefail
+          mkdir -p probe/src
+          cp Cargo.lock probe/
+          cp -r backend/src/services/http_client_reload{,.rs} backend/src/crypto probe/src/
+          if [ "$AK_TLS_PROVIDER" != fips ]; then cp backend/src/tls_provider.rs probe/src/; fi
+          cd probe
+          cat > Cargo.toml <<'EOF'
+          [workspace]
+          [package]
+          name = "reload-provider-check"
+          version = "0.1.0"
+          edition = "2024"
+          [features]
+          fips = ["aws-lc-rs/fips", "rustls/fips"]
+          [dependencies]
+          aws-lc-rs = "1.18"
+          rustls = { version = "0.23", default-features = false, features = ["ring", "aws_lc_rs", "std", "tls12"] }
+          reqwest = { version = "0.13", features = ["json", "stream", "form"] }
+          tokio = { version = "1", features = ["full"] }
+          tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+          rcgen = "0.14"
+          tempfile = "3"
+          hex = "0.4"
+          tracing = "0.1"
+          tracing-subscriber = "0.3"
+          metrics = "0.24"
+          metrics-util = { version = "0.20", default-features = false, features = ["debugging"] }
+          EOF
+          cat > build.rs <<'EOF'
+          fn main() {
+              println!("cargo:rustc-cfg=ak_test_shard=\"services-1\"");
+              println!("cargo:rustc-cfg=ak_test_shard=\"services-2\"");
+          }
+          EOF
+          cat > src/lib.rs <<'EOF'
+          #![allow(unexpected_cfgs, dead_code)]
+          mod crypto;
+          mod http_client_reload;
+          #[cfg(not(feature = "fips"))]
+          mod tls_provider;
+
+          #[test]
+          fn a_install_provider() {
+              assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+              #[cfg(feature = "fips")]
+              {
+                  assert_eq!(std::env::var("AK_TLS_PROVIDER").unwrap(), "fips");
+                  rustls::crypto::default_fips_provider().install_default().unwrap();
+                  assert!(aws_lc_rs::try_fips_mode().is_ok());
+                  assert!(rustls::crypto::CryptoProvider::get_default().unwrap().fips());
+              }
+              #[cfg(not(feature = "fips"))]
+              {
+                  let installed = tls_provider::install_process_provider().unwrap();
+                  assert_eq!(installed.kind.as_str(), std::env::var("AK_TLS_PROVIDER").unwrap());
+              }
+          }
+
+          #[test]
+          fn z_verify_provider() {
+              let installed = rustls::crypto::CryptoProvider::get_default().unwrap();
+              assert_eq!(installed.fips(), cfg!(feature = "fips"));
+              #[cfg(feature = "fips")]
+              assert!(aws_lc_rs::try_fips_mode().is_ok());
+          }
+          EOF
+      - name: Verify provider before and after the single-process TLS tests
+        working-directory: probe
+        env:
+          CARGO_PROFILE_TEST_DEBUG: '0'
+          CARGO_BUILD_JOBS: '4'
+        run: |
+          set -euo pipefail
+          args=()
+          if [ "$AK_TLS_PROVIDER" = fips ]; then args+=(--features fips); fi
+          cargo test --lib "${args[@]}" -- --test-threads=1 --skip tls_provider:: | tee results.log
+          test "$(grep '^test ' results.log | head -1)" = "test a_install_provider ... ok"
+          test "$(grep '^test .* \.\.\. ' results.log | tail -1)" = "test z_verify_provider ... ok"
+          test "$(grep -c '^test http_client_reload::tests::.* ok$' results.log)" -eq 20
+          grep -F 'test crypto::digest::tests::sha256_matches_known_answers ... ok' results.log
+          echo "Verified $AK_TLS_PROVIDER before and after all 20 CA tests and digest known answers"
+
+  focused:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: CA reload and policy
+            ref: 22ffe5dbc489fb169cc771f8b976c80a8de44b85
+            shard: services-1
+            filter: 'test(http_client_reload::tests::) | test(test_snapshot_and_reloaded_clients_enforce_the_same_policy)'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '10'
+      SQLX_OFFLINE: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.0
+          components: rustfmt
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Install protoc
+        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "added a 12 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
+          fi
+          swapon --show
+          free -m
+
+      - name: Formatting and static checks
+        id: static
+        continue-on-error: true
+        if: matrix.shard == 'services-1'
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          python3 scripts/ci/test-shards.py check
+          python3 scripts/ci/layering.py check
+          python3 scripts/ci/check-fail-open.py check
+      - name: Run focused tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_FILTER: ${{ matrix.filter }}
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 8 --no-fail-fast --no-tests=fail --profile ci
+
+      - name: Repeat the redirect regression under parallel load
+        run: |
+          set -euo pipefail
+          for pass in 1 2 3; do
+            cargo nextest run --locked -p artifact-keeper-backend --lib --features test-shard-services-1 -E 'test(replay_preserves_redirect_https_and_timeout_configuration) | test(concurrent_registration_requests_and_atomic_renames_are_serialized) | test(concurrent_https_requests_continue_during_atomic_rotations)' --test-threads 8 --no-tests=fail --profile ci
+          done
+      - name: Repeat reload tests with ring
+        if: matrix.label == 'CA reload and policy'
+        env:
+          AK_TLS_PROVIDER: ring
+        run: cargo nextest run --locked -p artifact-keeper-backend --lib --features test-shard-services-1 -E 'test(http_client_reload::tests::)' --no-tests=fail --profile ci
+      - name: Require static checks
+        if: steps.static.outcome == 'failure'
+        run: exit 1
