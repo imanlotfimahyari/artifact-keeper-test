@@ -1,4 +1,4 @@
-name: Validate core 6631
+name: Verify core stress
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -7,17 +7,23 @@ permissions:
   contents: read
 jobs:
   verify:
-    name: ${{ matrix.label }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - label: release-1.12.4
-            rev: 1d60f15812ea16f73e53b13ac80daa30aa624ca8
-          - label: current-main
-            rev: a86abaf7d1fa2c235d5fcfc1929154d6119e082c
-          - label: candidate
-            rev: 8f4bae7e3f6f98b972dd8d1d120d0015431259ba
+          - label: 6978-router
+            rev: 38dacc0bd4a2a0c91be59fef717ffa345071f3dc
+            shard: router
+            filter: "test(6978) | test(test_promote_refuses_a_held_or_rejected_source) | test(test_promote_consumes_approval) | test(test_bulk_promote_consumes_approval)"
+          - label: 6978-handlers-3
+            rev: 38dacc0bd4a2a0c91be59fef717ffa345071f3dc
+            shard: handlers-3
+            filter: "test(a_platform_manifest_of_a_held_index_is_not_promoted) | test(test_get_blob_blocked_for_vulnerable_image_but_not_clean_one)"
+          - label: 6978-services-1
+            rev: 38dacc0bd4a2a0c91be59fef717ffa345071f3dc
+            shard: services-1
+            filter: "test(registers_promoted_oci_tag_sizes_without_cataloging_digest_aliases) | test(test_quota_admission_concurrent_joint_excess_admits_exactly_one)"
+    name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -55,6 +61,18 @@ jobs:
           swapon --show
           free -m
 
+      - name: Check formatting and repository rules
+        id: static
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo fmt --all -- --check || rc=1
+          python3 scripts/ci/test-shards.py check || rc=1
+          python3 scripts/ci/layering.py check || rc=1
+          python3 scripts/ci/check-fail-open.py check || rc=1
+          python3 scripts/ci/changelog-fragments.py validate || rc=1
+          bash scripts/ci/check-duplicate-migrations.sh || rc=1
+          exit "$rc"
       - name: Start disposable PostgreSQL 18
         run: |
           set -euo pipefail
@@ -66,51 +84,12 @@ jobs:
           for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
           sqlx migrate run --source backend/migrations > /tmp/migrations.log
           tail -10 /tmp/migrations.log
-      - name: Measure saturated generic GET
+      - name: Focused tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_FILTER: ${{ matrix.filter }}
         run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path("backend/src/api/handlers/repositories.rs")
-          s=p.read_text()
-          i=s.index('    async fn test_download_artifact_local_streams_body_with_headers()')
-          a=s.index('        .await;',s.index('tdh::seed_artifact(',i))+len('        .await;')
-          b=s.index('\n    }',a)+6
-          s=s[:a]+'\n'+r'''        let db = sqlx::postgres::PgPoolOptions::new()
-                      .min_connections(2).max_connections(2)
-                      .connect_with(fx.pool.connect_options().as_ref().clone()).await.unwrap();
-                  let state = tdh::build_state(db.clone(), fx.storage_dir.to_str().unwrap());
-                  let router = tdh::router_with_auth(download_router(), state, tdh::make_auth(fx.user_id, &fx.username));
-                  use tower::ServiceExt;
-                  let mut jobs = vec![];
-                  for _ in 0..4 {
-                      let pool = db.clone();
-                      jobs.push(tokio::spawn(async move {
-                          loop {
-                              sqlx::query("SELECT pg_sleep(0.005)").execute(&pool).await.unwrap();
-                          }
-                      }));
-                  }
-                  let mut samples = Vec::new();
-                  for n in 0..65 {
-                      let req = tdh::get(format!("/{}/download/foo/bar.bin", fx.repo_key));
-                      let started = std::time::Instant::now();
-                      let response = router.clone().oneshot(req).await.unwrap();
-                      assert_eq!(response.status(), axum::http::StatusCode::OK);
-                      let hdr = started.elapsed().as_micros();
-                      let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
-                      assert_eq!(&bytes[..],body_bytes);
-                      if n >= 5 { samples.push((hdr,started.elapsed().as_micros())); }
-                  }
-                  for job in jobs {job.abort();}
-                  samples.sort_unstable();
-                  let h95=samples[56].0;
-                  samples.sort_unstable_by_key(|x|x.1);
-                  println!("SATURATED count=60 headers_p95_us={h95} body_p95_us={}", samples[56].1);
-                  fx.teardown().await;
-              }
-          '''+s[b:]
-          p.write_text(s)
-          PY
-          cargo nextest run --locked -p artifact-keeper-backend --lib --features test-shard-handlers-2 -E 'test(test_download_artifact_local_streams_body_with_headers)' --success-output immediate --no-tests=fail 2>&1 | tee /tmp/generic
-          grep 'SATURATED count=60' /tmp/generic
+          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
+      - name: Check static result
+        if: steps.static.outcome == 'failure'
+        run: exit 1
