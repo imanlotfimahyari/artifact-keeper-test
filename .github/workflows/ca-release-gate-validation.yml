@@ -1,4 +1,4 @@
-name: CA and token cache tests for e2b0420c
+name: Validate CA rotation on backend e2b0420c
 
 on:
   push:
@@ -9,48 +9,23 @@ permissions:
   contents: read
 
 jobs:
-  focused:
-    name: ${{ matrix.label }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: CA reload and policy
-            ref: e2b0420cf2aeacc659caf03de016e20832d9b5db
-            shard: services-1
-            filter: 'test(http_client_reload::tests::) | test(test_snapshot_and_reloaded_clients_enforce_the_same_policy)'
-          - label: API token cache
-            ref: 35b4fc88796c08fa47e80c7ed3ea9012f1622a42
-            shard: services-1
-            filter: 'test(test_token_cache_) | test(test_api_token_cache_ttl_constant)'
-          - label: Shared digest
-            ref: 35b4fc88796c08fa47e80c7ed3ea9012f1622a42
-            shard: services-2
-            filter: 'test(crypto::digest::tests::sha256_matches_known_answers)'
+  custom-ca-rotation:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 100
     env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_BUILD_JOBS: '4'
-      CARGO_INCREMENTAL: '0'
-      CARGO_NET_RETRY: '10'
-      SQLX_OFFLINE: 'true'
+      BACKEND_SHA: e2b0420cf2aeacc659caf03de016e20832d9b5db
+      TESTS_SHA: 36455b942dd05f3249c76b091f1a6219c719f8a0
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Check out backend PR 5194
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
-          ref: ${{ matrix.ref }}
+          ref: e2b0420cf2aeacc659caf03de016e20832d9b5db
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
-        with:
-          toolchain: 1.98.0
-          components: rustfmt
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
-        with:
-          tool: cargo-nextest@0.9.152
-      - name: Install protoc
-        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+
+      - name: Verify the backend revision
+        run: test "$(git rev-parse HEAD)" = "$BACKEND_SHA"
+
       - name: Add swap
         run: |
           if sudo fallocate -l 12G /ak-ci-swapfile \
@@ -64,29 +39,74 @@ jobs:
           swapon --show
           free -m
 
-      - name: Formatting and static checks
-        id: static
-        continue-on-error: true
-        if: matrix.shard == 'services-1'
-        run: |
-          set -euo pipefail
-          cargo fmt --all -- --check
-          python3 scripts/ci/test-shards.py check
-          python3 scripts/ci/layering.py check
-          python3 scripts/ci/check-fail-open.py check
-      - name: Run focused tests
-        env:
-          SHARD: ${{ matrix.shard }}
-          TEST_FILTER: ${{ matrix.filter }}
-        run: |
-          set -euo pipefail
-          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 8 --no-fail-fast --no-tests=fail --profile ci
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver-opts: |
+            memory=12g
+            memory-swap=27g
 
-      - name: Repeat reload tests with ring
-        if: matrix.label == 'CA reload and policy'
-        env:
-          AK_TLS_PROVIDER: ring
-        run: cargo nextest run --locked -p artifact-keeper-backend --lib --features test-shard-services-1 -E 'test(http_client_reload::tests::)' --no-tests=fail --profile ci
-      - name: Require static checks
-        if: steps.static.outcome == 'failure'
-        run: exit 1
+      - name: Build backend image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ./docker/Dockerfile.backend
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: artifact-keeper-backend:pr-test
+
+          build-args: |
+            CARGO_BUILD_JOBS=4
+            CARGO_PROFILE=ci
+            GIT_SHA=e2b0420cf2aeacc659caf03de016e20832d9b5db
+
+
+      - name: Check out test PR 916
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper-test
+          ref: 36455b942dd05f3249c76b091f1a6219c719f8a0
+          path: ca-tests
+          persist-credentials: false
+
+      - name: Run the mounted CA rotation release-gate tier
+        working-directory: ca-tests
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TESTS_SHA"
+          docker image inspect artifact-keeper-backend:pr-test --format 'Backend image ID {{.Id}}'
+          bash deploy-test/harness/run.sh custom-ca-rotation --backend-image artifact-keeper-backend:pr-test
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          files = Path('deploy-test/results/custom-ca-rotation').rglob('*.xml')
+          cases = [case for file in files for case in ElementTree.parse(file).iter('testcase')]
+          assert len(cases) == 6, f'Expected six assertions, found {len(cases)}'
+          assert all(len(case) == 0 or not any(child.tag in ('failure', 'error', 'skipped') for child in case) for case in cases)
+          print('PASS: all six CA rotation assertions')
+          PY
+
+          mv deploy-test/results/custom-ca-rotation deploy-test/results/default-ca-rotation
+
+      - name: Verify that the default build cannot pass as strict
+        working-directory: ca-tests
+        run: |
+          set -euo pipefail
+          rc=0
+          AK_FIPS_MODE=strict bash deploy-test/harness/run.sh custom-ca-rotation --backend-image artifact-keeper-backend:pr-test 2>&1 | tee "$RUNNER_TEMP/strict-guard.log" || rc=$?
+          test "$rc" -eq 11
+          grep -F 'Strict FIPS requested but backend did not confirm' "$RUNNER_TEMP/strict-guard.log"
+          echo "Negative control passed: this build cannot attest strict FIPS. Positive strict validation remains pending."
+
+      - name: Upload the tier result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: junit-custom-ca-rotation
+          path: |
+            ca-tests/deploy-test/results/default-ca-rotation/
+            ca-tests/deploy-test/results/custom-ca-rotation/
+          if-no-files-found: ignore
+
