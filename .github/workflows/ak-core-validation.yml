@@ -1,4 +1,4 @@
-name: Validate core 6818
+name: Validate core 5755
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
-          ref: 2559f0ad4032c0dc12b375b9d371f78e1191219d
+          ref: 0d6b73c47198893286d227898c4bf998983ac056
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
@@ -69,8 +69,8 @@ jobs:
           tail -10 /tmp/migrations.log
       - name: Focused tests
         env:
-          SHARD: services-2
-          TEST_FILTER: 'test(middleware::rate_limit::tests::registry_)'
+          SHARD: services-1
+          TEST_FILTER: 'test(audit_retention::tests::) | test(audit_service::tests::test_audit_action) | test(audit_schema::tests::)'
         run: |
           cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
       - name: Check static result
