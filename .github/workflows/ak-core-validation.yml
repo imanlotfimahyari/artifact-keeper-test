@@ -1,4 +1,4 @@
-name: Verify core revisionfinal
+name: Verify core dbproof
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -11,22 +11,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: 7639-services-1
-            rev: 8ef1617c92c56185f19ae72e0778b4d46075a2fe
+          - label: 7615-services-1
+            rev: 5b55f7adf281bb27e9becacfebaae4e831c6ab85
             shard: services-1
-            filter: "test(7639) | test(download_event_dispatch::tests::) | test(test_record_download_)"
-          - label: 7639-handlers-1
-            rev: 8ef1617c92c56185f19ae72e0778b4d46075a2fe
-            shard: handlers-1
-            filter: "test(admin_security::tests::)"
-          - label: 7639-handlers-2
-            rev: 8ef1617c92c56185f19ae72e0778b4d46075a2fe
-            shard: handlers-2
-            filter: "test(record_redirect_download_) | test(test_hosted_download_etag_) | test(test_virtual_repo_hosted_member_download_is_recorded) | test(test_download_artifact_local)"
-          - label: 7639-handlers-3
-            rev: 8ef1617c92c56185f19ae72e0778b4d46075a2fe
-            shard: handlers-3
-            filter: "test(test_get_manifest_) | test(test_pull_) | test(7246)"
+            filter: "test(7615) | test(test_create_repository_)"
+          - label: 5755-services-1
+            rev: 5a994aacec31b8d47605aff5f0087db2ef47dcc0
+            shard: services-1
+            filter: "test(5755) | test(audit_retention::tests::)"
     name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
