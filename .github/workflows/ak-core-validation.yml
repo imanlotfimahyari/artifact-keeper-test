@@ -1,4 +1,4 @@
-name: Validate core 7615
+name: Validate core 6978
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
-          ref: b33920dffb3acdbcf8d0ccaeef5a0bcbd6b68944
+          ref: 58e2728f0c196c74c025b5cf3d589b891d399dca
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
@@ -69,8 +69,8 @@ jobs:
           tail -10 /tmp/migrations.log
       - name: Focused tests
         env:
-          SHARD: handlers-3
-          TEST_FILTER: 'test(7615) | test(migration::tests::test_repository_assessment) | test(migration::tests::test_assessment_result_empty)'
+          SHARD: router
+          TEST_FILTER: 'test(6978) | test(test_promote_refuses_a_held_or_rejected_source) | test(test_promote_consumes_approval) | test(test_bulk_promote_consumes_approval)'
         run: |
           cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
       - name: Check static result
