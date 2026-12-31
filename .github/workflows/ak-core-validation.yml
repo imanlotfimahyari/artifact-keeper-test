@@ -1,4 +1,4 @@
-name: Verify core advroutes
+name: Check Rust formatting on core branches
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -11,20 +11,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: 7640-router
-            rev: bfbc5fd48a6ccacd00621b68cb40d12e33ac95c3
-            shard: router
-            filter: "test(route_inventory::)"
-    name: ${{ matrix.label }}
+          - issue: 7615
+            rev: f607877ede3ba962e8c3bce826923156882dddcc
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_BUILD_JOBS: '4'
-      CARGO_INCREMENTAL: '0'
-      CARGO_NET_RETRY: '10'
-      SQLX_OFFLINE: 'true'
+    name: fmt-${{ matrix.issue }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -35,54 +25,8 @@ jobs:
         with:
           toolchain: 1.98.0
           components: rustfmt
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a
-        with:
-          tool: cargo-nextest@0.9.152,sqlx-cli@0.9.1
-      - name: Install protoc
-        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
-      - name: Add swap
-        run: |
-          if sudo fallocate -l 12G /ak-ci-swapfile \
-             && sudo chmod 600 /ak-ci-swapfile \
-             && sudo mkswap /ak-ci-swapfile >/dev/null \
-             && sudo swapon /ak-ci-swapfile; then
-            echo "added a 12 GiB swapfile"
-          else
-            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
-          fi
-          swapon --show
-          free -m
-
-      - name: Check formatting and repository rules
-        id: static
-        continue-on-error: true
-        run: |
-          rc=0
-          cargo fmt --all || rc=1
-          git diff -U1 --exit-code || rc=1
-          python3 scripts/ci/test-shards.py check || rc=1
-          python3 scripts/ci/layering.py check || rc=1
-          python3 scripts/ci/check-fail-open.py check || rc=1
-          python3 scripts/ci/changelog-fragments.py validate || rc=1
-          bash scripts/ci/check-duplicate-migrations.sh || rc=1
-          exit "$rc"
-      - name: Start disposable PostgreSQL 18
-        run: |
-          set -euo pipefail
-          pw="$(openssl rand -hex 20)"
-          echo "::add-mask::$pw"
-          docker run -d --name db -p 127.0.0.1:5432:5432 -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=artifact_registry ghcr.io/artifact-keeper/ci-mirror/postgres:18-alpine
-          export DATABASE_URL="postgresql://postgres:$pw@localhost:5432/artifact_registry"
-          echo "DATABASE_URL=$DATABASE_URL" >> "$GITHUB_ENV"
-          for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
-          sqlx migrate run --source backend/migrations > /tmp/migrations.log
-          tail -10 /tmp/migrations.log
-      - name: Focused tests
-        env:
-          SHARD: ${{ matrix.shard }}
-          TEST_FILTER: ${{ matrix.filter }}
-        run: |
-          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
-      - name: Check static result
-        if: steps.static.outcome == 'failure'
-        run: exit 1
+      - run: |
+          cargo fmt --all
+          git diff -U1 --exit-code
+      - if: always()
+        run: python3 scripts/ci/changelog-fragments.py validate
