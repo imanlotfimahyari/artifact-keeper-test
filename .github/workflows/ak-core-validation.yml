@@ -120,11 +120,11 @@ jobs:
           BEGIN;
           SELECT ak_fold_proxy_usage();
           SELECT check_proxy_usage();
-          DO $ BEGIN
+          DO $$ BEGIN
               IF EXISTS (SELECT 1 FROM proxy_usage_deltas) THEN
                   RAISE EXCEPTION 'fold failed to drain charges';
               END IF;
-          END $;
+          END $$;
           ROLLBACK;
           DO $$ BEGIN
               IF (SELECT count(*) FROM proxy_usage_deltas) <> 1024 THEN
