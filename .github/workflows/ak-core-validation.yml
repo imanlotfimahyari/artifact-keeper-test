@@ -1,4 +1,4 @@
-name: Validate core 6430
+name: Verify core downloads
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -10,11 +10,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: [async-first, sync-first]
+        include:
+          - label: 6631-handlers-3
+            rev: ec90c6d8d495169b805f75881f3c5a0abf2038e6
+            shard: handlers-3
+            filter: "test(get_blob_streams_from_backend_with_size_bytes_content_length) | test(test_get_blob_blocked_for_vulnerable_image_but_not_clean_one) | test(test_shared_blob_) | test(test_hosted_blob_reblock_) | test(report_mode_serves_an_unheld_blob) | test(blob_scope_) | test(test_blob_with_no_scan_history) | test(blob_via_virtual_) | test(get_blob_)"
+          - label: 6631-services-1
+            rev: ec90c6d8d495169b805f75881f3c5a0abf2038e6
+            shard: services-1
+            filter: "test(test_enforce_download_gate_) | test(test_download_blocked_) | test(listing_refuses_what_the_download_gate_refuses) | test(6631)"
+          - label: 6631-handlers-2
+            rev: ec90c6d8d495169b805f75881f3c5a0abf2038e6
+            shard: handlers-2
+            filter: "test(test_download_artifact_local_) | test(generic_download_gates_proxy_cache_rows) | test(download_artifact_refuses_before_any_proxied_serve) | test(test_repositories_download_artifact_local_streams)"
+          - label: 6978-services-1
+            rev: 4ff990f025cef0365e0ba0bd27374252b808bcdb
+            shard: services-1
+            filter: "test(6978) | test(registers_promoted_oci_tag_sizes)"
+          - label: 6978-services-2
+            rev: 4ff990f025cef0365e0ba0bd27374252b808bcdb
+            shard: services-2
+            filter: "test(test_quota_admission_)"
+    name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      BASELINE_ORDER: ${{ matrix.order }}
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_BUILD_JOBS: '4'
@@ -25,7 +45,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
-          ref: 9ffae85849be836b5bc1757867869eb3070aa34c
+          ref: ${{ matrix.rev }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
@@ -36,6 +56,31 @@ jobs:
           tool: cargo-nextest@0.9.152,sqlx-cli@0.9.1
       - name: Install protoc
         run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "added a 12 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
+          fi
+          swapon --show
+          free -m
+
+      - name: Check formatting and repository rules
+        id: static
+        continue-on-error: true
+        run: |
+          rc=0
+          cargo fmt --all -- --check || rc=1
+          python3 scripts/ci/test-shards.py check || rc=1
+          python3 scripts/ci/layering.py check || rc=1
+          python3 scripts/ci/check-fail-open.py check || rc=1
+          python3 scripts/ci/changelog-fragments.py validate || rc=1
+          bash scripts/ci/check-duplicate-migrations.sh || rc=1
+          exit "$rc"
       - name: Start disposable PostgreSQL 18
         run: |
           set -euo pipefail
@@ -45,136 +90,14 @@ jobs:
           export DATABASE_URL="postgresql://postgres:$pw@localhost:5432/artifact_registry"
           echo "DATABASE_URL=$DATABASE_URL" >> "$GITHUB_ENV"
           for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
-          mv backend/migrations/517_durable_proxy_usage.sql /tmp/ledger.sql
           sqlx migrate run --source backend/migrations > /tmp/migrations.log
           tail -10 /tmp/migrations.log
-      - name: Compare proxy ledger strategies
+      - name: Focused tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_FILTER: ${{ matrix.filter }}
         run: |
-          set -euo pipefail
-          export PGHOST=localhost PGPORT=5432 PGUSER=postgres
-          export PGPASSWORD="${DATABASE_URL#postgresql://postgres:}"
-          export PGPASSWORD="${PGPASSWORD%%@*}"
-          command -v pgbench
-          #!/usr/bin/env bash
-          # Run with bash against a fresh migrated artifact_registry on disposable PostgreSQL.
-          # Supply libpq PGHOST, PGPORT, PGUSER and authentication via the environment.
-          set -euo pipefail
-
-          export PGDATABASE=ak_6430_scratch
-          createdb -T artifact_registry "$PGDATABASE"
-          work=$(mktemp -d)
-          trap 'rm -rf "$work"' EXIT
-          sql() { psql -X -q -v ON_ERROR_STOP=1 "$@"; }
-          sql <<'SQL'
-          INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url)
-          VALUES (md5('bench')::uuid, 'bench-6430', 'bench', 'bench', 'remote', 'generic', 'https://example.test');
-          INSERT INTO repository_usage_ledger(repository_id, hosted_bytes, proxy_bytes, oci_bytes, updated_at)
-          VALUES (md5('bench')::uuid, 0, 0, 0, now()) ON CONFLICT DO NOTHING;
-          SQL
-          cat > "$work/fill" <<'SQL'
-          WITH item AS (SELECT gen_random_uuid()::text AS path)
-          INSERT INTO proxy_cache_artifacts (repository_id, path, storage_key, metadata_key, size_bytes, checksum_sha256)
-          SELECT md5('bench')::uuid, path, 'proxy-cache/' || path, path || '.meta', 4096, repeat('a',64)
-          FROM item ON CONFLICT (repository_id, path) DO UPDATE SET size_bytes = excluded.size_bytes;
-          SQL
-          trial() {
-              local label=$1 sync=$2
-              PGOPTIONS="-c synchronous_commit=$sync" pgbench -n -c 64 -j 4 -t 16 -l \
-                  --log-prefix="$work/$label" -f "$work/fill" > "$work/result-$label"
-              grep 'transactions actually processed' "$work/result-$label"
-              awk '{print $3}' "$work/$label".* | sort -n | awk -v mode="$label" '
-                  { a[NR]=$1 } END {
-                      if (NR != 1024) exit 1
-                      printf "%s count=%d p99_ms=%.3f\n", mode, NR, a[int(NR*0.99+0.999)]/1000
-                  }'
-          }
-          case "${BASELINE_ORDER:-sync-first}" in
-              sync-first) trial baseline_sync on; trial baseline_async off ;;
-              async-first) trial baseline_async off; trial baseline_sync on ;;
-              *) echo "Invalid BASELINE_ORDER" >&2; exit 1 ;;
-          esac
-          sql -1 -f /tmp/ledger.sql
-          sql <<'SQL'
-          CREATE FUNCTION check_proxy_usage() RETURNS void LANGUAGE plpgsql AS $$
-          BEGIN
-              IF EXISTS (
-                  SELECT 1 FROM repositories r LEFT JOIN effective_repository_usage_ledger u ON u.repository_id=r.id
-                  WHERE coalesce(u.proxy_bytes,0) IS DISTINCT FROM
-                  (SELECT coalesce(sum(size_bytes),0) FROM proxy_cache_artifacts c WHERE c.repository_id=r.id)
-              ) THEN RAISE EXCEPTION 'reader and live catalog disagree'; END IF;
-          END $$;
-          CREATE FUNCTION reconcile_proxy_usage(repo uuid) RETURNS void LANGUAGE plpgsql AS $$
-          BEGIN
-              PERFORM pg_advisory_xact_lock_shared(hashtext('ak_proxy_usage_fold'), 0);
-              PERFORM pg_advisory_xact_lock(hashtext('ak_usage_ledger'),hashtext(repo::text));
-              INSERT INTO repository_usage_ledger(repository_id) VALUES(repo) ON CONFLICT DO NOTHING;
-              PERFORM hosted_bytes FROM repository_usage_ledger WHERE repository_id=repo FOR UPDATE;
-              WITH cleared AS (DELETE FROM proxy_usage_deltas WHERE repository_id=repo)
-              UPDATE repository_usage_ledger SET proxy_bytes=(SELECT coalesce(sum(size_bytes),0) FROM proxy_cache_artifacts WHERE repository_id=repo) WHERE repository_id=repo;
-          END $$;
-          SQL
-          trial delta_sync on
-          sql <<'SQL'
-          SELECT check_proxy_usage();
-          BEGIN;
-          SELECT ak_fold_proxy_usage();
-          SELECT check_proxy_usage();
-          ROLLBACK;
-          DO $$ BEGIN
-              IF (SELECT count(*) FROM proxy_usage_deltas) <> 1024 THEN
-                  RAISE EXCEPTION 'rollback lost deltas';
-              END IF;
-          END $$;
-          -- A failed update must restore the whole batch.
-          BEGIN;
-          ALTER TABLE repository_usage_ledger ADD CONSTRAINT force_failure CHECK(proxy_bytes < 1) NOT VALID;
-          DO $$ BEGIN
-              BEGIN
-                  PERFORM ak_fold_proxy_usage();
-                  RAISE EXCEPTION 'expected fold to reject a missing ledger base';
-              EXCEPTION WHEN check_violation THEN NULL;
-              END;
-              IF (SELECT count(*) FROM proxy_usage_deltas) <> 1024 THEN
-                  RAISE EXCEPTION 'failed fold lost deltas';
-              END IF;
-          END $$;
-          ROLLBACK;
-          UPDATE proxy_cache_artifacts SET size_bytes = 100;
-          SELECT check_proxy_usage();
-          SELECT ak_fold_proxy_usage();
-          SELECT check_proxy_usage();
-          DELETE FROM proxy_cache_artifacts;
-          SELECT check_proxy_usage();
-          SELECT reconcile_proxy_usage(md5('bench')::uuid);
-          SELECT check_proxy_usage();
-          SQL
-          trial concurrent_sync on &
-          fills=$!
-          for i in {1..16}; do
-              sql -c 'SELECT ak_fold_proxy_usage()' -c 'SELECT check_proxy_usage()' > /dev/null &
-              fold=$!
-              sql -c "SELECT reconcile_proxy_usage(md5('bench')::uuid)" -c 'SELECT check_proxy_usage()' > /dev/null
-              wait "$fold"
-          done
-          wait "$fills"
-          sql -c 'SELECT check_proxy_usage()' -c 'SELECT ak_fold_proxy_usage()' -c 'SELECT check_proxy_usage()'
-          echo 'proxy accounting checks passed'
-
-          sql <<'SQL'
-          INSERT INTO repositories (id, key, name, storage_path, repo_type, format, upstream_url)
-          VALUES (md5('other')::uuid,'other-6430','other','other','remote','generic','https://example.test');
-          UPDATE proxy_cache_artifacts SET repository_id=md5('other')::uuid;
-          SELECT check_proxy_usage();
-          SELECT ak_fold_proxy_usage();
-          SELECT check_proxy_usage();
-          UPDATE proxy_cache_artifacts SET size_bytes=size_bytes;
-          DO $$ BEGIN
-          IF EXISTS(SELECT FROM proxy_usage_deltas) THEN RAISE EXCEPTION 'no-op wrote delta'; END IF;
-          END $$;
-          DELETE FROM proxy_cache_artifacts;
-          SELECT check_proxy_usage();
-          SELECT ak_fold_proxy_usage();
-          SELECT check_proxy_usage();
-          SQL
-          echo "PASS accounting rollback, concurrent fold and reconciliation, moves, no-op and deletion"
-
+          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
+      - name: Check static result
+        if: steps.static.outcome == 'failure'
+        run: exit 1
