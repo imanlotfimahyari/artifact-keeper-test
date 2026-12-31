@@ -1,4 +1,4 @@
-name: Validate core 6978
+name: Validate final generic GET and proxy gates
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -7,12 +7,21 @@ permissions:
   contents: read
 jobs:
   verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: 6631-handlers-2
+            rev: 6fe4c730bbcb1510c545518fbf55394508ade4b5
+            shard: handlers-2
+            filter: "test(test_download_artifact_local_streams_body_with_headers) | test(generic_download_serves_docker_manifest_5594_db) | test(the_gate_runs_before_the_presigned_redirect_and_the_revision_read) | test(corrupted_object_is_a_502_on_the_generic_route) | test(test_repositories_download_artifact_local_streams_1608) | test(test_require_visible_) | test(test_download_artifact_local_) | test(out_of_token_scope) | test(generic_download_gates_proxy_cache_rows) | test(download_artifact_refuses_before_any_proxied_serve)"
+    name: ${{ matrix.label }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
-      CARGO_BUILD_JOBS: '4'
+      CARGO_BUILD_JOBS: '3'
       CARGO_INCREMENTAL: '0'
       CARGO_NET_RETRY: '10'
       SQLX_OFFLINE: 'true'
@@ -20,7 +29,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: imanlotfimahyari/artifact-keeper
-          ref: 133db9b446b1abcf7575a204162c56bba9b1b61b
+          ref: ${{ matrix.rev }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
@@ -67,37 +76,12 @@ jobs:
           for i in {1..45}; do if psql "$DATABASE_URL" -c 'select version()' 2>/dev/null; then break; fi; sleep 1; done
           sqlx migrate run --source backend/migrations > /tmp/migrations.log
           tail -10 /tmp/migrations.log
-      - name: Isolated storage GC after copy interruption
+      - name: Focused tests
+        env:
+          SHARD: ${{ matrix.shard }}
+          TEST_FILTER: ${{ matrix.filter }}
         run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path('backend/src/api/handlers/promotion.rs')
-          s=p.read_text()
-          a=s.index('            assert!(durable);',s.index('async fn promotion_charges_target_and_journals_before_copy_6978'))+len('            assert!(durable);')
-          probe=r'''
-                      let gc = crate::services::storage_gc_service::StorageGcService::new(
-                          pool.clone(), state.storage_registry.clone());
-                      sqlx::query("UPDATE oci_gc_candidates SET recorded_at = now() - interval '48 hours' WHERE source_repository_id=$1")
-                          .bind(tgt).execute(&pool).await.unwrap();
-                      gc.run_gc(false).await.unwrap();
-                      assert!(!destination.exists(&key).await.unwrap(), "orphan was not reclaimed");
-                      assert!(storage.exists(&key).await.unwrap(), "source must survive");
-                      println!("RECLAIMED orphan and retained source");
-          '''
-          s=s[:a]+probe+s[a:]
-          b=s.index('            assert_eq!(copies, 1);',a)+len('            assert_eq!(copies, 1);')
-          s=s[:b]+r'''
-                      sqlx::query("UPDATE oci_gc_candidates SET recorded_at = now() - interval '48 hours' WHERE source_repository_id=$1")
-                          .bind(tgt).execute(&pool).await.unwrap();
-                      gc.run_gc(false).await.unwrap();
-                      let live:String=sqlx::query_scalar("SELECT storage_key FROM artifacts WHERE repository_id=$1").bind(tgt).fetch_one(&pool).await.unwrap();
-                      assert!(destination.exists(&live).await.unwrap());
-                      assert!(storage.exists(&live).await.unwrap());
-                      println!("RETAINED committed target and source");
-          '''+s[b:]
-          p.write_text(s)
-          PY
-          cargo nextest run --locked -p artifact-keeper-backend --lib --features test-shard-router -E 'test(6978)' --test-threads 1 --no-tests=fail --success-output immediate 2>&1 | tee /tmp/reclaim
-          grep 'RECLAIMED orphan' /tmp/reclaim
-          grep 'RETAINED committed' /tmp/reclaim
+          cargo nextest run --locked -p artifact-keeper-backend --lib --features "test-shard-$SHARD" -E "$TEST_FILTER" --test-threads 2 --no-fail-fast --no-tests=fail --profile ci
+      - name: Check static result
+        if: steps.static.outcome == 'failure'
+        run: exit 1
