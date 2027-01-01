@@ -1,4 +1,4 @@
-name: Verify migration gate coverage
+name: Run the three migration release tiers for issue 7615
 on:
   push:
     branches: [validation/ak-core-dec31]
@@ -6,17 +6,119 @@ on:
 permissions:
   contents: read
 jobs:
-  verify:
+  build:
+    name: Build migration candidate
     runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '10'
+      SQLX_OFFLINE: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imanlotfimahyari/artifact-keeper
+          ref: 8d0d357a7404454d3e28ead9ea8a1ac87d9d2dc1
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: 1.98.0
+          components: rustfmt
+      - name: Install protoc
+        run: bash scripts/ci/apt-install-bounded.sh protobuf-compiler
+      - name: Add swap
+        run: |
+          if sudo fallocate -l 12G /ak-ci-swapfile \
+             && sudo chmod 600 /ak-ci-swapfile \
+             && sudo mkswap /ak-ci-swapfile >/dev/null \
+             && sudo swapon /ak-ci-swapfile; then
+            echo "added a 12 GiB swapfile"
+          else
+            echo "::warning title=No extra swap::could not add /ak-ci-swapfile; this job runs with the image's default swap only."
+          fi
+          swapon --show
+          free -m
+
+      - name: Check candidate on upstream main
+        run: |
+          git config user.name "Integration check"
+          git config user.email "ci@example.invalid"
+          git fetch --no-tags origin 8d0d357a7404454d3e28ead9ea8a1ac87d9d2dc1
+          git checkout --detach 8d0d357a7404454d3e28ead9ea8a1ac87d9d2dc1
+          git fetch --no-tags https://github.com/artifact-keeper/artifact-keeper.git 93460e2c082c872e7fd91ff15579bc3f6e2b1db9
+          git merge --no-edit --no-ff 93460e2c082c872e7fd91ff15579bc3f6e2b1db9
+      - name: Build backend
+        run: cargo build --locked -p artifact-keeper-backend --bin artifact-keeper
+      - name: Package the PR binary for isolated Docker tests
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/candidate"
+          cp target/debug/artifact-keeper "$RUNNER_TEMP/candidate/"
+          cd "$RUNNER_TEMP/candidate"
+          ldd artifact-keeper
+          sha256sum artifact-keeper > checksum
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: backend-pr7738
+          path: ${{ runner.temp }}/candidate/
+          retention-days: 1
+          if-no-files-found: error
+  gate:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: [conda-migration-subdir-path, migration-package-catalog, migration]
+    name: ${{ matrix.tier }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: 0ae0a48b5f0a3f126c992db6713e897e31a0f970
           persist-credentials: false
-      - name: Validate release gate issue references and Bash syntax
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: backend-pr7738
+          path: ${{ runner.temp }}/candidate/
+      - name: Create local test image
         run: |
           set -euo pipefail
-          scripts/check-fix-coverage.sh
-          for script in deploy-test/harness/lib/migration_reuse.sh deploy-test/harness/tiers/{conda-migration-subdir-path/oracle.sh,migration-package-catalog/oracle.sh,migration/window_dryrun.sh}; do
-            bash -n "$script"
-          done
+          cd "$RUNNER_TEMP/candidate"
+          sha256sum -c checksum
+          chmod +x artifact-keeper
+          cat >Dockerfile <<'EOF'
+          FROM ubuntu:24.04
+          RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates libssl3t64 liblzma5 libgcc-s1 zlib1g && rm -rf /var/lib/apt/lists/*
+          RUN mkdir -p /data/storage /data/backups /data/plugins /home/artifact /app && chown -R 1001:0 /data /home/artifact /app
+          COPY artifact-keeper /usr/local/bin/
+          WORKDIR /app
+          ENV HOME=/home/artifact HOST=0.0.0.0 PORT=8080 GRYPE_DB_AUTO_UPDATE=false
+          USER 1001:0
+          CMD ["artifact-keeper"]
+          EOF
+          docker build -t localhost/ak-migration:8d0d357a .
+          docker run --rm --entrypoint ldd localhost/ak-migration:8d0d357a /usr/local/bin/artifact-keeper
+      - name: Run unmodified release tier
+        env:
+          TIER: ${{ matrix.tier }}
+        run: |
+          set -euo pipefail
+          chmod +x deploy-test/harness/{run,run-tiers}.sh
+          test -s "deploy-test/harness/tiers/$TIER/manifest"
+          docker compose version
+          ./deploy-test/harness/run-tiers.sh --backend-image localhost/ak-migration:8d0d357a "$TIER" | tee "$RUNNER_TEMP/result"
+          grep -Eq "^  PASS  ${TIER}$" "$RUNNER_TEMP/result"
+      - name: Summarize test results
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          for p in pathlib.Path("deploy-test/results").rglob("*.xml"):
+              for case in ET.parse(p).iter("testcase"):
+                  print("CASE",case.get("name"),[c.tag for c in case if c.tag in ("error","skipped","failure")])
+          PY
